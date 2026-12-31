@@ -33,6 +33,20 @@ case "$action" in
     check|status|rollback|auto|wait|watch|repair|prepare|rescue) ;;
     *) usage >&2; exit 64 ;;
 esac
+fail() {
+    printf 'step=%s\n' "$1"
+    case "$1" in
+        require_root) echo "请用 root 执行本机操作。" ;;
+        disabled|not_enabled|inactive) echo "已停用或服务未运行。请先核对人工停用记录，不会自动启用。" ;;
+        different_installer|controller_changed) echo "安装程序版本未知或有改动，保留现场。请使用与本机匹配的原版程序。" ;;
+        existing*|*_drift|*_changed|incomplete_install) echo "检测到已有安装、冲突或文件变化。请先核实归属，勿删除规则和安装记录。" ;;
+        locked) echo "另一次操作尚未结束，请稍后重试。" ;;
+        missing_*) echo "请检查依赖和本机软件源。仅在新装时用 --apply 自动补包。" ;;
+        missing|no_local_install) echo "未找到独立安装。请先执行 sh install.sh check 检查本机。" ;;
+        *) echo "请核对上述阶段的系统条件与安装记录，再用 sh install.sh status 核验。" ;;
+    esac >&2
+    exit 42
+}
 previous=/var/lib/latiao-maintenance/traffic-filter-precutover
 old=latiao-outbound-guard
 new=latiao-traffic-filter
@@ -52,7 +66,6 @@ else
     unit=/etc/init.d/$old
     boot=/etc/init.d/$new
 fi
-fail() { printf 'step=%s\n' "$1"; exit 42; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 fingerprint() { sha256sum | cut -d' ' -f1; }
 regular() {
@@ -251,13 +264,59 @@ xb_policy=/etc/xboard-node/outbound-guard.json
 base_dir=/var/lib/latiao-maintenance
 backup=$base_dir/traffic-filter-local
 config=/etc/$new
+lock=/run/$new.lock
 txn=$backup.upgrade
 
 [ "$(id -u)" = 0 ] || fail require_root
 need() {
+    missing=
     for program do
-        command -v "$program" >/dev/null || fail "missing_$program"
+        if ! command -v "$program" >/dev/null; then
+            echo "缺少命令 $program" >&2
+            missing=${missing:-$program}
+        fi
     done
+    [ -z "$missing" ] || fail "missing_$missing"
+}
+# Package selection is deliberately narrower than the capability-based
+# fallback for existing Linux callers. Never source a host configuration.
+platform() {
+    need awk uname
+    case $(uname -m) in
+        x86_64|i?86|aarch64|arm*l|riscv64|ppc64le) ;;
+        *) fail unsupported_architecture ;;
+    esac
+    distro=$(awk -F= '
+        {gsub(/["\047]/,"",$2)}
+        $1=="ID" {id=$2}
+        $1=="VERSION_ID" {ver=$2}
+        END {
+            if (ver !~ /^[0-9]+([.][0-9]+)*$/) exit 1
+            split(ver,v,"[.]")
+            if (id=="debian" && (v[1]+0==12 || v[1]+0==13)) print id
+            else if (id=="alpine" && (v[1]+0>3 || (v[1]+0==3 && v[2]+0>=20))) print id
+            else print "other"
+        }' /etc/os-release) || fail unknown_system
+    if [ "$manager" = systemd ]; then
+        need systemctl systemd-run
+        systemctl show -p Version --value >/dev/null || fail systemd_unavailable
+    else
+        need rc-service rc-update rc-status supervise-daemon
+        [ -x /sbin/openrc-run ] && [ -x /etc/init.d/localmount ] &&
+            rc-status -r >/dev/null || fail openrc_unavailable
+    fi
+}
+vacant() {
+    for path in "$runner" "$config" /etc/init.d/"$new" /etc/systemd/system/"$new".service \
+        "$previous" "$previous-portable" "$base_dir/traffic-filter-install" "$base" "$guard" "$unit" \
+        "$xb_policy" /etc/xboard-node/outbound-guard.base.json; do
+        absent "$path" || fail existing_install
+    done
+    if enabled "$new" || is_active "$new" || enabled "$old" || is_active "$old"; then fail existing; fi
+}
+available_for_packages() {
+    absent "$backup" && absent "$txn" || fail existing_install
+    vacant
 }
 # Only an explicit, fresh install may invoke the distribution package manager.
 # Keep package transactions out of the filter installation timeout.
@@ -265,24 +324,33 @@ prepare_packages() (
     umask 022
     set --
     command -v nft >/dev/null || set -- "$@" nftables
-    if grep -Eq '^ID="?debian"?$' /etc/os-release; then
+    if [ "$distro" = debian ]; then
         command -v flock >/dev/null && command -v unshare >/dev/null || set -- "$@" util-linux
         command -v timeout >/dev/null || set -- "$@" coreutils
-        distro=debian
-    elif grep -Eq '^ID="?alpine"?$' /etc/os-release; then
+    elif [ "$distro" = alpine ]; then
         command -v flock >/dev/null || set -- "$@" flock
         command -v unshare >/dev/null && command -v setsid >/dev/null || set -- "$@" util-linux-misc
         command -v timeout >/dev/null || set -- "$@" coreutils
-        distro=alpine
     else
         return 0
     fi
     [ "$#" -gt 0 ] || return 0
-    for path in "$backup" "$runner" "$config" "$boot" "$previous" "$previous-portable" \
-        "$base_dir/traffic-filter-install" "$base" "$guard" "$unit" "$xb_policy" \
-        /etc/xboard-node/outbound-guard.base.json; do
-        absent "$path" || fail existing_install
-    done
+    available_for_packages
+    # Serialize the bootstrap even on images where flock itself is missing.
+    if command -v flock >/dev/null; then
+        absent "$lock" || regular "$lock"
+        exec 9>>"$lock"
+        flock -n 9 || fail locked
+    else
+        mkdir -m700 "$lock.bootstrap" || fail locked
+        trap 'rmdir "$lock.bootstrap"' EXIT
+    fi
+    available_for_packages
+    if command -v nft >/dev/null; then
+        tables=$(nft list tables) || fail nft_unavailable
+        if printf '%s\n' "$tables" | grep -Eq "^table inet ($table|$legacy)$"; then fail existing; fi
+    fi
+    echo "本次将从系统软件源安装 $*，失败请检查本机软件源后重试。" >&2
     if [ "$distro" = debian ]; then
         need apt-get
         export DEBIAN_FRONTEND=noninteractive
@@ -293,9 +361,8 @@ prepare_packages() (
         apk add --no-cache "$@"
     fi
 )
+case "$action" in prepare|install|check) platform ;; esac
 if [ "$action" = prepare ]; then
-    if [ "$manager" = systemd ]; then need systemctl systemd-run
-    else need rc-service rc-update supervise-daemon; fi
     prepare_packages
     exit 0
 fi
@@ -312,7 +379,10 @@ if [ "$action" = watch ]; then
 fi
 need nft flock timeout sha256sum cmp stat readlink mktemp cat cut grep rm
 case "$action" in
-    install|check) need awk date sort dirname mkdir cp mv chmod touch ;;
+    install|check)
+        need awk date sort dirname mkdir cp mv chmod touch sleep
+        timeout -k 1 2 sh -c 'exit 0' || fail unsupported_timeout
+        (exec 8</etc/os-release; flock -sn 8) || fail unsupported_flock ;;
     status) need awk date sort ;;
     rollback|auto) need dirname cp mv touch ;;
 esac
@@ -328,6 +398,14 @@ esac
 if ! absent "$base_dir"; then private_dir "$base_dir"; fi
 if ! absent "$backup"; then private_dir "$backup"; fi
 if ! absent "$config"; then private_dir "$config"; fi
+released() {
+    case "$1" in
+        aa2f9202cbdc6124570ddd8bc350fda01594355769acc95214cfa1aaf829548e|\
+        5d4a3a29cda70960ba8bb07326df48b00a114b050b905703c833099cadfd4dc9|\
+        7b263a95fc11ef1d532dce7fd9c2fb9ba14f069d2603867848d3863bb6d306ea) ;;
+        *) fail different_installer ;;
+    esac
+}
 # A fresh download can maintain an earlier standalone installation. Run its
 # own verified controller, which takes the lock and checks its exact assets.
 case "$action" in
@@ -335,11 +413,15 @@ case "$action" in
         if ! absent "$backup" && [ "$0" != "$backup/controller" ]; then
             regular "$backup/controller"
             regular "$backup/sums"
-            grep -Fxq "$(sha "$backup/controller")  controller" "$backup/sums" || fail controller_changed
+            saved=$(sha "$backup/controller")
+            grep -Fxq "$saved  controller" "$backup/sums" || fail controller_changed
+            if ! cmp -s "$0" "$backup/controller"; then released "$saved"; fi
+            if [ "$action" = status ]; then
+                echo "下载程序 $(sha "$0" | cut -c1-12) / 已装程序 $(printf %.12s "$saved")" >&2
+            fi
             exec /bin/sh "$backup/controller" "$action"
         fi ;;
 esac
-lock=/run/$new.lock
 absent "$lock" || regular "$lock"
 case "$action" in
     check|status) if ! absent "$lock"; then exec 9<"$lock"; flock -sn 9 || fail locked; fi ;;
@@ -348,8 +430,8 @@ case "$action" in
         [ "$0" = "$txn/controller" ] || fail internal_only
         exec 9>>"$lock"
         echo "$$" > "$txn/ready"
-        flock 9 ;;
-    auto|rollback) exec 9>>"$lock"; flock 9 ;;
+        timeout 210 flock 9 || fail locked ;;
+    auto) exec 9>>"$lock"; timeout 210 flock 9 || fail locked ;;
     *) exec 9>>"$lock"; flock -n 9 || fail locked ;;
 esac
 tmp=$(mktemp -d /run/filter-local.XXXXXXXX)
@@ -667,12 +749,14 @@ After=local-fs.target nftables.service
 Before=network-pre.target shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=exec
 ExecStartPre=$runner start
 ExecStart=/bin/sh $backup/controller watch
-Restart=always
+Restart=on-failure
 RestartSec=5
 
 [Install]
@@ -688,26 +772,23 @@ supervisor=supervise-daemon
 command=/bin/sh
 command_args="$backup/controller watch"
 respawn_delay=5
-respawn_max=0
+respawn_max=5
+respawn_period=60
 start_pre() { $runner start; }
 UNIT
         chmod 755 "$tmp/boot"
     fi
 }
 
-# The two public standalone controllers share the same policy. Do not trust
+# The supported standalone controllers share the same policy. Do not trust
 # the rule version alone: a managed or locally edited install is not ours.
 upgrade_source() {
-    case $(sha "$backup/controller") in
-        aa2f9202cbdc6124570ddd8bc350fda01594355769acc95214cfa1aaf829548e|\
-        7b263a95fc11ef1d532dce7fd9c2fb9ba14f069d2603867848d3863bb6d306ea) ;;
-        *) fail different_installer ;;
-    esac
+    released "$(sha "$backup/controller")"
     for path in "$previous" "$previous-portable" "$base_dir/traffic-filter-install"; do
         absent "$path" || fail existing_install
     done
     absent "$backup/disabled" || fail disabled
-    # The third recorded asset of both supported releases is the boot unit.
+    # The third recorded asset is the boot unit.
     cmp -s "$backup/3.after" "$boot" || fail boot_changed
 }
 save_bundle() (
@@ -756,7 +837,7 @@ restore_upgrade() {
         healthy
     fi
     finish_upgrade
-    echo "restored previous installation" >&2
+    echo "restored previous installation / 已恢复 $(sha "$backup/controller" | cut -c1-12)，请运行 sh install.sh status 核验。" >&2
 }
 if [ "$action" = rescue ]; then
     [ -f "$txn/ready" ] && [ "$(cat "$txn/ready")" = "$$" ] || exit 0
@@ -765,7 +846,6 @@ if [ "$action" = rescue ]; then
 fi
 upgrade() {
     need unshare setsid nohup sleep chown
-    if [ "$manager" = openrc ]; then need supervise-daemon; fi
     headroom
     make_assets
     # The live kernel table and counters stay in place throughout the swap.
@@ -815,16 +895,16 @@ absent "$disabled" || fail disabled
 snapshot
 if ! absent "$backup"; then
     regular "$backup/controller"
-    change=0
+    same=1
     if ! cmp -s "$0" "$backup/controller"; then
+        same=0
         upgrade_source
-        change=1
     fi
     [ -f "$backup/confirmed" ] || fail incomplete_install
     verify_assets after
     enabled "$new" || fail not_enabled
     healthy
-    if [ "$change" = 1 ]; then
+    if [ "$same" = 0 ]; then
         upgrade
         exit 0
     fi
@@ -835,23 +915,18 @@ fi
 
 # Never take over an installation without our verified local bundle.
 fresh() {
-    for path in "$runner" "$config" /etc/init.d/"$new" /etc/systemd/system/"$new".service \
-        "$previous" "$previous-portable" "$base_dir/traffic-filter-install"; do
-        absent "$path" || fail existing_install
-    done
-    if grep -q "^table inet $table " "$tmp/live" || is_active "$new" || enabled "$new"; then fail existing; fi
+    vacant
+    if grep -q "^table inet $table " "$tmp/live"; then fail existing; fi
 }
 fresh
 [ "$action" != status ] || fail missing
 need unshare
 if [ "$manager" = systemd ]; then
-    need systemd-run
     for job in "$timer.service" "$timer.timer" "$new-revert.timer" "$new-revert.service" "$new.service"; do
         [ "$(systemctl show -p LoadState --value "$job")" = not-found ] || fail previous_job
     done
 else
-    need setsid nohup tr sleep supervise-daemon
-    [ -x /sbin/openrc-run ] || fail openrc
+    need setsid nohup tr
 fi
 for path in /etc /usr/local /var/lib "$(dirname "$boot")"; do private_dir "$path"; done
 if ! absent /usr/local/lib; then private_dir /usr/local/lib; fi
