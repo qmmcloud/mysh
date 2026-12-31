@@ -14,10 +14,11 @@ export PATH=/usr/sbin:/sbin:/usr/bin:/bin:/usr/local/bin LC_ALL=C
 new_version=tf-d3a8d114c26fc03f
 usage() {
     cat <<'HELP'
-用法  sh install.sh [check|--apply|status|rollback|version]
+用法  sh install.sh [check|--apply|status|metrics|rollback|version]
   check     只预检。默认动作，也可用 --dry-run
   --apply   新机按需补包安装，已知旧版原地升级，同版只验活
   status    核验本机已装版本，显示拦截计数
+  metrics   只读输出本机状态与拦截指标（Prometheus 文本）
   rollback  关闭本脚本安装的过滤、自检和自启，保留停用标记
   version   显示当前安装包的规则版本
 仅用于普通 Linux 落地机。本机直连出站共用规则，安装不重启代理。
@@ -30,14 +31,16 @@ case "$action" in
     version|--version) echo "$new_version"; exit 0 ;;
     --dry-run) action=check ;;
     --apply|install) action=install ;;
-    check|status|rollback|auto|wait|watch|repair|prepare|rescue) ;;
+    check|status|metrics|rollback|auto|wait|watch|repair|prepare|rescue) ;;
     *) usage >&2; exit 64 ;;
 esac
 fail() {
+    if [ "$action" = metrics ]; then exec 1>&2; fi
     printf 'step=%s\n' "$1"
     case "$1" in
         require_root) echo "请用 root 执行本机操作。" ;;
         disabled|not_enabled|inactive) echo "已停用或服务未运行。请先核对人工停用记录，不会自动启用。" ;;
+        metrics_unsupported) echo "已装旧版不提供此接口。可用 status 核验，查询不会升级。" ;;
         different_installer|controller_changed) echo "安装程序版本未知或有改动，保留现场。请使用与本机匹配的原版程序。" ;;
         existing*|*_drift|*_changed|incomplete_install) echo "检测到已有安装、冲突或文件变化。请先核实归属，勿删除规则和安装记录。" ;;
         locked) echo "另一次操作尚未结束，请稍后重试。" ;;
@@ -270,6 +273,8 @@ backup=$base_dir/traffic-filter-local
 config=/etc/$new
 lock=/run/$new.lock
 txn=$backup.upgrade
+watch_pid=/run/$new.watch.pid
+last_check=/run/$new.last-check
 
 [ "$(id -u)" = 0 ] || fail require_root
 need() {
@@ -375,6 +380,7 @@ if [ "$action" = watch ] || [ "$action" = repair ]; then
 fi
 if [ "$action" = watch ]; then
     # The init system owns this loop. Each pass is bounded and releases the lock.
+    echo "$$" > "$watch_pid"
     while sleep 30; do
         [ -f "$backup/confirmed" ] && absent "$disabled" || continue
         timeout -k 2 20 /bin/sh "$0" repair || printf 'filter self-check failed\n' >&2
@@ -387,7 +393,7 @@ case "$action" in
         need awk date sort dirname mkdir cp mv chmod touch sleep sync
         timeout -k 1 2 sh -c 'exit 0' || fail unsupported_timeout
         (exec 8</etc/os-release; flock -sn 8) || fail unsupported_flock ;;
-    status) need awk date sort ;;
+    status|metrics) need awk date sort ;;
     rollback|auto) need dirname cp mv touch sync ;;
 esac
 if [ "$manager" = systemd ]; then need systemctl
@@ -404,6 +410,7 @@ if ! absent "$backup"; then private_dir "$backup"; fi
 if ! absent "$config"; then private_dir "$config"; fi
 released() {
     case "$1" in
+        b978eb460a690d500c31bcca36350e07e3a8cd577ac419e14bdf4d97e24010c8|\
         aa2f9202cbdc6124570ddd8bc350fda01594355769acc95214cfa1aaf829548e|\
         2026be368b1195f663ac5a50f1e8c79912b67895e86e415b3b813bd4dbfe805e|\
         5d4a3a29cda70960ba8bb07326df48b00a114b050b905703c833099cadfd4dc9|\
@@ -414,13 +421,16 @@ released() {
 # A fresh download can maintain an earlier standalone installation. Run its
 # own verified controller, which takes the lock and checks its exact assets.
 case "$action" in
-    status|rollback)
+    status|metrics|rollback)
         if ! absent "$backup" && [ "$0" != "$backup/controller" ]; then
             regular "$backup/controller"
             regular "$backup/sums"
             saved=$(sha "$backup/controller")
             grep -Fxq "$saved  controller" "$backup/sums" || fail controller_changed
-            if ! cmp -s "$0" "$backup/controller"; then released "$saved"; fi
+            if ! cmp -s "$0" "$backup/controller"; then
+                released "$saved"
+                [ "$action" != metrics ] || fail metrics_unsupported
+            fi
             if [ "$action" = status ]; then
                 echo "下载程序 $(sha "$0" | cut -c1-12) / 已装程序 $(printf %.12s "$saved")" >&2
             fi
@@ -429,7 +439,7 @@ case "$action" in
 esac
 absent "$lock" || regular "$lock"
 case "$action" in
-    check|status) if ! absent "$lock"; then exec 9<"$lock"; flock -sn 9 || fail locked; fi ;;
+    check|status|metrics) if ! absent "$lock"; then exec 9<"$lock"; flock -sn 9 || fail locked; fi ;;
     repair) exec 9>>"$lock"; flock -n 9 || exit 0 ;;
     rescue)
         [ "$0" = "$txn/controller" ] || fail internal_only
@@ -442,9 +452,14 @@ esac
 tmp=$(mktemp -d /run/filter-local.XXXXXXXX)
 recovery=0
 build=
+checked=0
 cleanup() {
     code=$?
     trap - 0 HUP INT TERM
+    # Only completed inspections count. Reads, lock contention and skips do not.
+    if [ "$checked" = 1 ]; then
+        date +%s > "$tmp/stamp" && mv "$tmp/stamp" "$last_check" || echo "self-check timestamp unavailable" >&2
+    fi
     if [ "$recovery" = upgrade ]; then
         restore_upgrade
     elif [ "$recovery" = 1 ]; then
@@ -456,7 +471,7 @@ cleanup() {
     exit "$code"
 }
 trap cleanup 0
-trap 'exit 43' HUP INT TERM
+trap 'checked=0; exit 43' HUP INT TERM
 
 # No dependency on a specific proxy or the fleet collector. Unknown sockets
 # get no exemption. Limit this to the same host-only path as the managed rules.
@@ -468,10 +483,13 @@ snapshot() {
     sort -u "$tmp/listeners" > "$tmp/tcp"
     echo "$others $(sha "$tmp/tcp")" > "$tmp/layout"
 }
-healthy() {
-    is_active "$new" || fail inactive
+read_counters() {
     "$runner" metrics > "$tmp/counters"
     [ "$(grep -c '_total{' "$tmp/counters")" = 10 ] || fail counter_coverage
+}
+healthy() {
+    is_active "$new" || fail inactive
+    read_counters
 }
 owned() {
     if absent "$backup"; then fail no_local_install; fi
@@ -591,6 +609,7 @@ NEW_RULES
 }
 repair_table() {
     [ -f "$backup/confirmed" ] && absent "$disabled" && enabled "$new" || return 0
+    checked=1
     if nft -nst list table inet "$table" > "$tmp/live" 2>/dev/null; then
         cmp -s "$tmp/live" "$backup/current" || fail table_changed
         return 0
@@ -897,10 +916,69 @@ upgrade() {
     echo "upgraded $new_version"
 }
 
+# Check the actual watch process independently of the rules left in the kernel.
+watching() {
+    is_active "$new" && [ -s "$watch_pid" ] || return 1
+    pid=$(cat "$watch_pid") || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    printf '/bin/sh\000%s/controller\000watch\000' "$backup" | cmp -s - "/proc/$pid/cmdline"
+}
+observe() {
+    watcher=0
+    if watching; then watcher=1; fi
+    last=0
+    if ! absent "$last_check"; then
+        last=$(cat "$last_check")
+        case "$last" in ''|*[!0-9]*) fail invalid_self_check_time ;; esac
+    fi
+    script_version=$(sha "$backup/controller" | cut -c1-12)
+    off=0
+    if ! absent "$disabled"; then off=1; fi
+    active=0
+    tables=$(nft list tables)
+    if printf '%s\n' "$tables" | grep -qx "table inet $table"; then
+        nft -nst list table inet "$table" > "$tmp/observed"
+        if cmp -s "$backup/current" "$tmp/observed"; then
+            read_counters
+            active=1
+        fi
+    fi
+}
+emit_metrics() {
+    if [ "$active" = 1 ]; then
+        cat "$tmp/counters"
+    else
+        stamp=$(date +%s)
+        printf 'latiao_traffic_filter_info{version="%s",firewall_backend="nftables",proxy_backend="host-only"} 1\n' "$new_version"
+        echo 'latiao_traffic_filter_active 0'
+        echo "latiao_traffic_filter_sample_timestamp_seconds $stamp"
+    fi
+    printf 'latiao_traffic_filter_script_info{version="%s"} 1\n' "$script_version"
+    echo "latiao_traffic_filter_watcher_up $watcher"
+    echo "latiao_traffic_filter_disabled $off"
+    echo "latiao_traffic_filter_last_self_check_timestamp_seconds $last"
+}
 if ! absent "$txn"; then
     [ "$action" = install ] || fail pending_upgrade
     restore_upgrade
 fi
+case "$action" in
+    status|metrics)
+        owned
+        [ -f "$backup/confirmed" ] || fail incomplete_install
+        verify_assets after
+        observe
+        if [ "$action" = metrics ]; then emit_metrics; exit 0; fi
+        echo "已装脚本 $script_version / 规则 $new_version / 过滤生效 $active / 自检运行 $watcher / 停用 $off / 最近自检 $last" >&2
+        [ "$off" = 0 ] || fail disabled
+        snapshot
+        enabled "$new" || fail not_enabled
+        [ "$watcher" = 1 ] || fail inactive
+        [ "$active" = 1 ] || fail table_changed
+        echo "active $new_version"
+        cat "$tmp/counters"
+        exit 0 ;;
+esac
 absent "$disabled" || fail disabled
 snapshot
 if [ -f "$backup/confirmed" ]; then
@@ -918,7 +996,6 @@ if [ -f "$backup/confirmed" ]; then
         exit 0
     fi
     echo "active $new_version"
-    if [ "$action" = status ]; then cat "$tmp/counters"; fi
     exit 0
 fi
 
@@ -965,7 +1042,6 @@ if ! absent "$backup"; then
     fi
 fi
 fresh
-[ "$action" != status ] || fail missing
 need unshare
 if [ "$manager" = systemd ]; then
     for job in "$timer.service" "$timer.timer" "$new-revert.timer" "$new-revert.service" "$new.service"; do
