@@ -16,9 +16,9 @@ usage() {
     cat <<'HELP'
 用法  sh install.sh [check|--apply|status|rollback|version]
   check     只预检。默认动作，也可用 --dry-run
-  --apply   安装、验活并开启自启，安装中断有五分钟关闭保护
+  --apply   按需补包，安装、验活、启用自启和定时自检
   status    核验本机已装版本，显示拦截计数
-  rollback  关闭本脚本安装的过滤和自启，保留停用标记
+  rollback  关闭本脚本安装的过滤、自检和自启，保留停用标记
   version   显示当前安装包的规则版本
 仅用于普通 Linux 落地机。本机直连出站共用规则，安装不重启代理。
 HELP
@@ -30,7 +30,7 @@ case "$action" in
     version|--version) echo "$new_version"; exit 0 ;;
     --dry-run) action=check ;;
     --apply|install) action=install ;;
-    check|status|rollback|auto|wait) ;;
+    check|status|rollback|auto|wait|watch|repair|prepare) ;;
     *) usage >&2; exit 64 ;;
 esac
 previous=/var/lib/latiao-maintenance/traffic-filter-precutover
@@ -258,6 +258,57 @@ need() {
         command -v "$program" >/dev/null || fail "missing_$program"
     done
 }
+# Only an explicit, fresh install may invoke the distribution package manager.
+# Keep package transactions out of the filter installation timeout.
+prepare_packages() (
+    umask 022
+    set --
+    command -v nft >/dev/null || set -- "$@" nftables
+    if grep -Eq '^ID="?debian"?$' /etc/os-release; then
+        command -v flock >/dev/null && command -v unshare >/dev/null || set -- "$@" util-linux
+        command -v timeout >/dev/null || set -- "$@" coreutils
+        distro=debian
+    elif grep -Eq '^ID="?alpine"?$' /etc/os-release; then
+        command -v flock >/dev/null || set -- "$@" flock
+        command -v unshare >/dev/null && command -v setsid >/dev/null || set -- "$@" util-linux-misc
+        command -v timeout >/dev/null || set -- "$@" coreutils
+        distro=alpine
+    else
+        return 0
+    fi
+    [ "$#" -gt 0 ] || return 0
+    for path in "$backup" "$runner" "$config" "$boot" "$previous" "$previous-portable" \
+        "$base_dir/traffic-filter-install" "$base" "$guard" "$unit" "$xb_policy" \
+        /etc/xboard-node/outbound-guard.base.json; do
+        absent "$path" || fail existing_install
+    done
+    if [ "$distro" = debian ]; then
+        need apt-get
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update
+        apt-get -y --no-install-recommends --no-upgrade --no-remove install "$@"
+    else
+        need apk
+        apk add --no-cache "$@"
+    fi
+)
+if [ "$action" = prepare ]; then
+    if [ "$manager" = systemd ]; then need systemctl systemd-run
+    else need rc-service rc-update supervise-daemon; fi
+    prepare_packages
+    exit 0
+fi
+if [ "$action" = watch ] || [ "$action" = repair ]; then
+    [ "$0" = "$backup/controller" ] || fail internal_only
+fi
+if [ "$action" = watch ]; then
+    # The init system owns this loop. Each pass is bounded and releases the lock.
+    while sleep 30; do
+        [ -f "$backup/confirmed" ] && absent "$disabled" || continue
+        timeout -k 2 20 /bin/sh "$0" repair || printf 'filter self-check failed\n' >&2
+    done
+    exit 1
+fi
 need nft flock timeout sha256sum cmp stat readlink mktemp cat cut grep rm
 case "$action" in
     install|check) need awk date sort dirname mkdir cp mv chmod touch ;;
@@ -291,6 +342,7 @@ lock=/run/$new.lock
 absent "$lock" || regular "$lock"
 case "$action" in
     check|status) if ! absent "$lock"; then exec 9<"$lock"; flock -sn 9 || fail locked; fi ;;
+    repair) exec 9>>"$lock"; flock -n 9 || exit 0 ;;
     auto|rollback) exec 9>>"$lock"; flock 9 ;;
     *) exec 9>>"$lock"; flock -n 9 || fail locked ;;
 esac
@@ -361,8 +413,8 @@ case "$action" in
     auto|rollback) close_local; exit ;;
 esac
 
-make_assets() {
-    cat > "$tmp/new.nft" <<'NEW_RULES'
+write_rules() {
+    cat <<'NEW_RULES'
 table inet latiao_traffic_filter {
  counter high_risk_port { }
  counter blocked_cidr { }
@@ -437,6 +489,31 @@ table inet latiao_traffic_filter {
  }
 }
 NEW_RULES
+}
+repair_table() {
+    [ -f "$backup/confirmed" ] && absent "$disabled" && enabled "$new" || return 0
+    if nft -nst list table inet "$table" > "$tmp/live" 2>/dev/null; then
+        cmp -s "$tmp/live" "$backup/current" || fail table_changed
+        return 0
+    fi
+    owned
+    verify_assets after
+    snapshot
+    # Exclusive creation and rules in one transaction. Never merge into
+    # another owner's table, even if it appears after the snapshot.
+    {
+        printf 'create table inet %s\n' "$table"
+        write_rules
+    } > "$tmp/restore"
+    absent "$disabled" && enabled "$new" || return 0
+    nft -f "$tmp/restore"
+    "$runner" status
+    echo "restored $new_version"
+}
+if [ "$action" = repair ]; then repair_table; exit 0; fi
+
+make_assets() {
+    write_rules > "$tmp/new.nft"
     unshare --net sh -ec '
         nft -f "$1/new.nft"
         nft -nst list table inet latiao_traffic_filter > "$1/current"
@@ -570,9 +647,9 @@ FILTER_END
     sh -n "$tmp/runner"
     printf '{"version":"%s"}\n' "$new_version" > "$tmp/state"
     if [ "$manager" = systemd ]; then
-        cat > "$tmp/boot" <<'UNIT'
+        cat > "$tmp/boot" <<UNIT
 [Unit]
-Description=Node outbound traffic filter
+Description=Node outbound traffic filter and self-check
 DefaultDependencies=no
 After=local-fs.target nftables.service
 Before=network-pre.target shutdown.target
@@ -580,26 +657,27 @@ Wants=network-pre.target
 Conflicts=shutdown.target
 
 [Service]
-Type=oneshot
-ExecStart=/usr/local/lib/latiao-traffic-filter start
-RemainAfterExit=yes
+Type=exec
+ExecStartPre=$runner start
+ExecStart=/bin/sh $backup/controller watch
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 UNIT
         chmod 644 "$tmp/boot"
     else
-        cat > "$tmp/boot" <<'UNIT'
+        cat > "$tmp/boot" <<UNIT
 #!/sbin/openrc-run
-description="Node outbound traffic filter"
+description="Node outbound traffic filter and self-check"
 depend() { need localmount; after nftables; before net; }
-start() {
-    ebegin "Checking outbound traffic filter"
-    /usr/local/lib/latiao-traffic-filter start
-    eend $?
-}
-# Removing the boot hook must not remove the active table outside the transaction.
-stop() { return 0; }
+supervisor=supervise-daemon
+command=/bin/sh
+command_args="$backup/controller watch"
+respawn_delay=5
+respawn_max=0
+start_pre() { $runner start; }
 UNIT
         chmod 755 "$tmp/boot"
     fi
@@ -635,7 +713,7 @@ if [ "$manager" = systemd ]; then
         [ "$(systemctl show -p LoadState --value "$job")" = not-found ] || fail previous_job
     done
 else
-    need setsid nohup tr sleep
+    need setsid nohup tr sleep supervise-daemon
     [ -x /sbin/openrc-run ] || fail openrc
 fi
 for path in /etc /usr/local /var/lib "$(dirname "$boot")"; do private_dir "$path"; done
@@ -686,7 +764,11 @@ echo "active $new_version"
 echo "请使用同一安装入口核验或停用过滤。运行 sh install.sh status 或 sh install.sh rollback"
 LOCAL_FILTER_END
     case "${1:-}" in
-        install|--apply) timeout -k 10 175 /bin/sh "$work/controller" "$@" </dev/null ;;
+        prepare) exit 64 ;;
+        install|--apply)
+            [ "$#" -eq 1 ] || exit 64
+            /bin/sh "$work/controller" prepare </dev/null
+            timeout -k 10 175 /bin/sh "$work/controller" "$@" </dev/null ;;
         *) /bin/sh "$work/controller" "$@" </dev/null ;;
     esac
 }
