@@ -16,7 +16,7 @@ usage() {
     cat <<'HELP'
 用法  sh install.sh [check|--apply|status|rollback|version]
   check     只预检。默认动作，也可用 --dry-run
-  --apply   按需补包，安装、验活、启用自启和定时自检
+  --apply   新机按需补包安装，已知旧版原地升级，同版只验活
   status    核验本机已装版本，显示拦截计数
   rollback  关闭本脚本安装的过滤、自检和自启，保留停用标记
   version   显示当前安装包的规则版本
@@ -30,7 +30,7 @@ case "$action" in
     version|--version) echo "$new_version"; exit 0 ;;
     --dry-run) action=check ;;
     --apply|install) action=install ;;
-    check|status|rollback|auto|wait|watch|repair|prepare) ;;
+    check|status|rollback|auto|wait|watch|repair|prepare|rescue) ;;
     *) usage >&2; exit 64 ;;
 esac
 previous=/var/lib/latiao-maintenance/traffic-filter-precutover
@@ -251,6 +251,7 @@ xb_policy=/etc/xboard-node/outbound-guard.json
 base_dir=/var/lib/latiao-maintenance
 backup=$base_dir/traffic-filter-local
 config=/etc/$new
+txn=$backup.upgrade
 
 [ "$(id -u)" = 0 ] || fail require_root
 need() {
@@ -343,18 +344,27 @@ absent "$lock" || regular "$lock"
 case "$action" in
     check|status) if ! absent "$lock"; then exec 9<"$lock"; flock -sn 9 || fail locked; fi ;;
     repair) exec 9>>"$lock"; flock -n 9 || exit 0 ;;
+    rescue)
+        [ "$0" = "$txn/controller" ] || fail internal_only
+        exec 9>>"$lock"
+        echo "$$" > "$txn/ready"
+        flock 9 ;;
     auto|rollback) exec 9>>"$lock"; flock 9 ;;
     *) exec 9>>"$lock"; flock -n 9 || fail locked ;;
 esac
 tmp=$(mktemp -d /run/filter-local.XXXXXXXX)
 recovery=0
+build=
 cleanup() {
     code=$?
     trap - 0 HUP INT TERM
-    if [ "$recovery" = 1 ]; then
+    if [ "$recovery" = upgrade ]; then
+        restore_upgrade
+    elif [ "$recovery" = 1 ]; then
         exec 9>&-
         /bin/sh "$backup/controller" auto || printf 'step=rollback_failed\n' >&2
     fi
+    if [ -n "$build" ]; then rm -rf "$build"; fi
     rm -rf "$tmp"
     exit "$code"
 }
@@ -385,7 +395,9 @@ close_local() {
     owned
     if [ "$action" = auto ] && ! absent "$backup/confirmed"; then return 0; fi
     if ! absent "$backup/begun"; then
-        if [ "$action" = rollback ]; then verify_assets either; fi
+        if [ "$action" = rollback ]; then
+            if [ -f "$backup/confirmed" ]; then verify_assets after; else verify_assets either; fi
+        fi
         # Never delete an unrelated or manually replaced table.
         tables=$(nft list tables)
         if printf '%s\n' "$tables" | grep -qx "table inet $table"; then
@@ -518,7 +530,7 @@ make_assets() {
         nft -f "$1/new.nft"
         nft -nst list table inet latiao_traffic_filter > "$1/current"
     ' preflight "$tmp"
-    nft -c -f "$tmp/new.nft"
+    if absent "$backup"; then nft -c -f "$tmp/new.nft"; fi
     for feature in '192.0.2.0/24' '3fff::/20' '6881-6889' '5901' '11211' '270/hour' 'hook output' 'policy accept' 'flags dynamic,timeout' 'gc-interval'; do
         grep -Fq "$feature" "$tmp/current" || fail incompatible_kernel
     done
@@ -683,20 +695,145 @@ UNIT
     fi
 }
 
+# The two public standalone controllers share the same policy. Do not trust
+# the rule version alone: a managed or locally edited install is not ours.
+upgrade_source() {
+    case $(sha "$backup/controller") in
+        aa2f9202cbdc6124570ddd8bc350fda01594355769acc95214cfa1aaf829548e|\
+        7b263a95fc11ef1d532dce7fd9c2fb9ba14f069d2603867848d3863bb6d306ea) ;;
+        *) fail different_installer ;;
+    esac
+    for path in "$previous" "$previous-portable" "$base_dir/traffic-filter-install"; do
+        absent "$path" || fail existing_install
+    done
+    absent "$backup/disabled" || fail disabled
+    # The third recorded asset of both supported releases is the boot unit.
+    cmp -s "$backup/3.after" "$boot" || fail boot_changed
+}
+save_bundle() (
+    backup=$1
+    mkdir -m700 "$backup"
+    idx=0
+    record "$runner" "$tmp/runner"
+    record "$config/state.json" "$tmp/state"
+    record "$boot" "$tmp/boot"
+    cp "$tmp/layout" "$tmp/current" "$backup/"
+    cp "$0" "$backup/controller"
+    chmod 600 "$backup/controller"
+    (cd "$backup" && sha256sum manifest layout current controller ./*.after > sums)
+    verify_assets before
+)
+finish_upgrade() {
+    # Rename is the commit point. A waiting recovery process sees either
+    # the whole transaction or no transaction, never a half-removed backup.
+    done_dir=$(mktemp -d "$base_dir/.filter-done.XXXXXXXX")
+    mv "$txn" "$done_dir/finished"
+    recovery=0
+    rm -rf "$done_dir"
+}
+restore_upgrade() {
+    private_dir "$txn"
+    regular "$txn/controller"
+    cmp -s "$0" "$txn/controller" || fail different_installer
+    if ! absent "$txn/old"; then
+        private_dir "$txn/old"
+        (cd "$txn/old" && sha256sum -c sums >/dev/null)
+        if ! absent "$backup"; then
+            private_dir "$backup"
+            owned
+            verify_assets either
+            svc stop "$new"
+            copy_atomic "$txn/old/3.after" "$boot"
+            mv "$backup" "$txn/failed"
+        fi
+        mv "$txn/old" "$backup"
+    fi
+    upgrade_source
+    verify_assets after
+    reload
+    if absent "$disabled" && enabled "$new"; then
+        svc start "$new"
+        healthy
+    fi
+    finish_upgrade
+    echo "restored previous installation" >&2
+}
+if [ "$action" = rescue ]; then
+    [ -f "$txn/ready" ] && [ "$(cat "$txn/ready")" = "$$" ] || exit 0
+    restore_upgrade
+    exit 0
+fi
+upgrade() {
+    need unshare setsid nohup sleep chown
+    if [ "$manager" = openrc ]; then need supervise-daemon; fi
+    headroom
+    make_assets
+    # The live kernel table and counters stay in place throughout the swap.
+    cmp -s "$tmp/current" "$backup/current" && cmp -s "$tmp/runner" "$runner" &&
+        cmp -s "$tmp/state" "$config/state.json" || fail policy_changed
+    if [ "$action" = check ]; then echo "upgrade-ready $new_version"; return; fi
+    [ "$action" = install ] || fail invalid_action
+    build=$(mktemp -d "$base_dir/.filter-build.XXXXXXXX")
+    save_bundle "$build/next"
+    touch "$build/next/begun" "$build/next/confirmed"
+    cp "$0" "$build/controller"
+    mv "$build" "$txn"
+    build=
+    # Parent holds the operation lock. On a hard interruption the detached
+    # helper acquires it and restores the old service, never disabling rules.
+    setsid nohup /bin/sh "$txn/controller" rescue 9>&- </dev/null >/dev/null 2>&1 &
+    for attempt in 1 2 3 4 5; do
+        [ -s "$txn/ready" ] && break
+        sleep 1
+    done
+    [ -s "$txn/ready" ] && kill -0 "$(cat "$txn/ready")" || fail recovery_not_ready
+    verify_assets after
+    enabled "$new" && absent "$disabled" || fail disabled
+    healthy
+    recovery=upgrade
+    svc stop "$new"
+    absent "$disabled" && enabled "$new" || fail disabled
+    mv "$backup" "$txn/old"
+    mv "$txn/next" "$backup"
+    set_files
+    verify_assets after
+    reload
+    svc start "$new"
+    enabled "$new" || fail not_enabled
+    healthy
+    snapshot
+    cmp -s "$tmp/layout" "$backup/layout" || fail service_drift
+    finish_upgrade
+    echo "upgraded $new_version"
+}
+
+if ! absent "$txn"; then
+    [ "$action" = install ] || fail pending_upgrade
+    restore_upgrade
+fi
 absent "$disabled" || fail disabled
 snapshot
 if ! absent "$backup"; then
-    owned
+    regular "$backup/controller"
+    change=0
+    if ! cmp -s "$0" "$backup/controller"; then
+        upgrade_source
+        change=1
+    fi
     [ -f "$backup/confirmed" ] || fail incomplete_install
     verify_assets after
     enabled "$new" || fail not_enabled
     healthy
+    if [ "$change" = 1 ]; then
+        upgrade
+        exit 0
+    fi
     echo "active $new_version"
     if [ "$action" = status ]; then cat "$tmp/counters"; fi
     exit 0
 fi
 
-# Never adopt, migrate, disable or replace an existing installation.
+# Never take over an installation without our verified local bundle.
 fresh() {
     for path in "$runner" "$config" /etc/init.d/"$new" /etc/systemd/system/"$new".service \
         "$previous" "$previous-portable" "$base_dir/traffic-filter-install"; do
@@ -726,16 +863,7 @@ if [ "$action" = check ]; then echo "ready $new_version"; exit 0; fi
 
 if absent "$base_dir"; then mkdir -m700 "$base_dir"; fi
 if absent /usr/local/lib; then mkdir -m755 /usr/local/lib; fi
-mkdir -m700 "$backup"
-idx=0
-record "$runner" "$tmp/runner"
-record "$config/state.json" "$tmp/state"
-record "$boot" "$tmp/boot"
-cp "$tmp/layout" "$tmp/current" "$backup/"
-cp "$0" "$backup/controller"
-chmod 600 "$backup/controller"
-(cd "$backup" && sha256sum manifest layout current controller ./*.after > sums)
-verify_assets before
+save_bundle "$backup"
 recovery=1
 arm
 snapshot
