@@ -5,8 +5,8 @@ set -eu
 umask 077
 export PATH=/usr/sbin:/sbin:/usr/bin:/bin:/usr/local/bin LC_ALL=C
 
-PKG_VERSION="1.0.0"
-CLIENT_SHA256="6019454959fe8abefac38becb3d8b5490e069b67f9e9a1435bb8c5e1dfaad8b0"
+PKG_VERSION="1.0.1"
+CLIENT_SHA256="e6db5a848cdf5475d87fb1b00957470c4274b316363515333f7f1525802b6416"
 INSTALL_LIBEXEC="/usr/local/libexec/latiao-cert"
 CLIENT_PATH="$INSTALL_LIBEXEC/client.py"
 LOOP_PATH="$INSTALL_LIBEXEC/sync-loop.sh"
@@ -212,7 +212,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-CLIENT_VERSION = "1.0.0"
+CLIENT_VERSION = "1.0.1"
 ENVELOPE_SCHEMA = "cert-envelope/v1"
 ENROLL_TOKEN_PREFIX = "lce1"
 MANAGED_MARKER = ".latiao-cert-managed.json"
@@ -727,7 +727,12 @@ def _http_post_json(url: str, raw_body: bytes, headers: dict[str, str],
         _NoRedirectHandler(),
         urllib.request.HTTPSHandler(context=ctx) if ctx else urllib.request.HTTPSHandler(),
     )
-    req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
+    req_headers = dict(headers)
+    if not any(k.lower() == "user-agent" for k in req_headers):
+        req_headers["User-Agent"] = f"latiao-cert/{CLIENT_VERSION}"
+    if not any(k.lower() == "accept" for k in req_headers):
+        req_headers["Accept"] = "application/json"
+    req = urllib.request.Request(url, data=raw_body, headers=req_headers, method="POST")
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(2 * 1024 * 1024)
