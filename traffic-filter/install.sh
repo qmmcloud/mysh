@@ -168,15 +168,6 @@ headroom() {
     fi
     [ -n "$mem" ] && [ "$mem" -ge 15000 ] || fail low_available
 }
-copy_atomic() {
-    parent=$(dirname "$2")
-    private_dir "$parent"
-    temp=$(mktemp "$parent/.filter950.XXXXXXXX")
-    if ! cp -p "$1" "$temp" || ! cmp -s "$temp" "$1" || ! mv -f "$temp" "$2"; then
-        rm -f "$temp"
-        fail copy_failure
-    fi
-}
 record() {
     idx=$((idx+1))
     before=-; after=-
@@ -260,6 +251,19 @@ disarm() {
     fi
     if armed && [ "$action" != auto ]; then fail timer_running; fi
 }
+# Persist the contents before exposing a new name, even on first creation.
+copy_atomic() {
+    parent=$(dirname "$2")
+    private_dir "$parent"
+    temp=$(mktemp "$parent/.filter950.XXXXXXXX")
+    if ! cp -p "$1" "$temp" || ! cmp -s "$temp" "$1" ||
+        ! sync "$temp" || ! mv -f "$temp" "$2"; then
+        rm -f "$temp"
+        fail copy_failure
+    fi
+    sync "$parent"
+}
+
 xb_policy=/etc/xboard-node/outbound-guard.json
 base_dir=/var/lib/latiao-maintenance
 backup=$base_dir/traffic-filter-local
@@ -380,11 +384,11 @@ fi
 need nft flock timeout sha256sum cmp stat readlink mktemp cat cut grep rm
 case "$action" in
     install|check)
-        need awk date sort dirname mkdir cp mv chmod touch sleep
+        need awk date sort dirname mkdir cp mv chmod touch sleep sync
         timeout -k 1 2 sh -c 'exit 0' || fail unsupported_timeout
         (exec 8</etc/os-release; flock -sn 8) || fail unsupported_flock ;;
     status) need awk date sort ;;
-    rollback|auto) need dirname cp mv touch ;;
+    rollback|auto) need dirname cp mv touch sync ;;
 esac
 if [ "$manager" = systemd ]; then need systemctl
 else need rc-service rc-update; fi
@@ -401,6 +405,7 @@ if ! absent "$config"; then private_dir "$config"; fi
 released() {
     case "$1" in
         aa2f9202cbdc6124570ddd8bc350fda01594355769acc95214cfa1aaf829548e|\
+        2026be368b1195f663ac5a50f1e8c79912b67895e86e415b3b813bd4dbfe805e|\
         5d4a3a29cda70960ba8bb07326df48b00a114b050b905703c833099cadfd4dc9|\
         7b263a95fc11ef1d532dce7fd9c2fb9ba14f069d2603867848d3863bb6d306ea) ;;
         *) fail different_installer ;;
@@ -803,6 +808,7 @@ save_bundle() (
     chmod 600 "$backup/controller"
     (cd "$backup" && sha256sum manifest layout current controller ./*.after > sums)
     verify_assets before
+    sync "$backup"/* "$backup"
 )
 finish_upgrade() {
     # Rename is the commit point. A waiting recovery process sees either
@@ -810,6 +816,7 @@ finish_upgrade() {
     done_dir=$(mktemp -d "$base_dir/.filter-done.XXXXXXXX")
     mv "$txn" "$done_dir/finished"
     recovery=0
+    sync "$base_dir"
     rm -rf "$done_dir"
 }
 restore_upgrade() {
@@ -857,7 +864,9 @@ upgrade() {
     save_bundle "$build/next"
     touch "$build/next/begun" "$build/next/confirmed"
     cp "$0" "$build/controller"
+    sync "$build/controller" "$build/next" "$build"
     mv "$build" "$txn"
+    sync "$base_dir"
     build=
     # Parent holds the operation lock. On a hard interruption the detached
     # helper acquires it and restores the old service, never disabling rules.
@@ -875,6 +884,7 @@ upgrade() {
     absent "$disabled" && enabled "$new" || fail disabled
     mv "$backup" "$txn/old"
     mv "$txn/next" "$backup"
+    sync "$base_dir" "$txn"
     set_files
     verify_assets after
     reload
@@ -893,14 +903,13 @@ if ! absent "$txn"; then
 fi
 absent "$disabled" || fail disabled
 snapshot
-if ! absent "$backup"; then
+if [ -f "$backup/confirmed" ]; then
     regular "$backup/controller"
     same=1
     if ! cmp -s "$0" "$backup/controller"; then
         same=0
         upgrade_source
     fi
-    [ -f "$backup/confirmed" ] || fail incomplete_install
     verify_assets after
     enabled "$new" || fail not_enabled
     healthy
@@ -913,16 +922,54 @@ if ! absent "$backup"; then
     exit 0
 fi
 
-# Never take over an installation without our verified local bundle.
+# Only this exact installer can finish a fresh install after a new boot.
+# Neither a manual stop nor the five-minute safety rollback is a power loss.
+resume_source() {
+    owned
+    regular "$backup/installing"
+    absent "$backup/aborted" && absent "$backup/disabled" && absent "$backup/confirmed" &&
+        absent "$previous" && absent "$previous-portable" && absent "$base_dir/traffic-filter-install" &&
+        absent "$backup/1.before" && absent "$backup/2.before" && absent "$backup/3.before" ||
+        fail incomplete_install
+    started=$(cat "$backup/installing")
+    [ -n "$started" ] && [ "$started" != "$(cat /proc/sys/kernel/random/boot_id)" ] || fail incomplete_install
+    verify_assets either
+}
+confirm_install() {
+    if [ "$manager" = systemd ]; then sync /etc/systemd/system/multi-user.target.wants
+    else sync /etc/runlevels/default; fi
+    mv "$backup/installing" "$backup/confirmed"
+    recovery=0
+    sync "$backup"
+}
 fresh() {
-    vacant
+    if [ "$resume" = 0 ]; then vacant
+    else
+        resume_source
+        if enabled "$new" || is_active "$new"; then fail existing; fi
+    fi
     if grep -q "^table inet $table " "$tmp/live"; then fail existing; fi
 }
+resume=0
+if ! absent "$backup"; then
+    [ "$action" = install ] && [ -f "$backup/installing" ] || fail incomplete_install
+    resume=1
+    resume_source
+    if enabled "$new"; then
+        # Power was lost between enabling the unit and recording success.
+        verify_assets after
+        healthy
+        confirm_install
+        echo "active $new_version"
+        exit 0
+    fi
+fi
 fresh
 [ "$action" != status ] || fail missing
 need unshare
 if [ "$manager" = systemd ]; then
     for job in "$timer.service" "$timer.timer" "$new-revert.timer" "$new-revert.service" "$new.service"; do
+        if [ "$resume" = 1 ] && [ "$job" = "$new.service" ] && [ -f "$boot" ]; then continue; fi
         [ "$(systemctl show -p LoadState --value "$job")" = not-found ] || fail previous_job
     done
 else
@@ -938,7 +985,17 @@ if [ "$action" = check ]; then echo "ready $new_version"; exit 0; fi
 
 if absent "$base_dir"; then mkdir -m700 "$base_dir"; fi
 if absent /usr/local/lib; then mkdir -m755 /usr/local/lib; fi
-save_bundle "$backup"
+if [ "$resume" = 0 ]; then
+    build=$(mktemp -d "$base_dir/.filter-build.XXXXXXXX")
+    save_bundle "$build/next"
+    cat /proc/sys/kernel/random/boot_id > "$build/next/installing"
+    sync "$build/next/installing" "$build/next"
+    mv "$build/next" "$backup"
+    sync "$base_dir"
+else
+    cmp -s "$tmp/current" "$backup/current" && cmp -s "$tmp/runner" "$backup/1.after" &&
+        cmp -s "$tmp/state" "$backup/2.after" && cmp -s "$tmp/boot" "$backup/3.after" || fail policy_changed
+fi
 recovery=1
 arm
 snapshot
@@ -946,7 +1003,7 @@ fresh
 cmp -s "$tmp/layout" "$backup/layout" || fail service_drift
 in_use
 armed || fail timer_not_ready
-mkdir -m700 "$config"
+if absent "$config"; then mkdir -m700 "$config"; fi
 touch "$backup/begun"
 set_files
 verify_assets after
@@ -960,8 +1017,7 @@ svc enable "$new"
 enabled "$new" || fail enable_failed
 healthy
 armed || fail expired
-touch "$backup/confirmed"
-recovery=0
+confirm_install
 disarm
 echo "active $new_version"
 echo "请使用同一安装入口核验或停用过滤。运行 sh install.sh status 或 sh install.sh rollback"
