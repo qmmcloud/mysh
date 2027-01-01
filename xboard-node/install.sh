@@ -14,8 +14,8 @@ set +x
 set -eu
 umask 077
 repo='qmmcloud/mysh'
-release='1.0-rc1'
-assets="https://github.com/$repo/releases/download/xboard-node-v1.0-rc1"
+release='1.0-rc2'
+assets="https://github.com/$repo/releases/download/xboard-node-v1.0-rc2"
 entry="https://raw.githubusercontent.com/$repo/main/xboard-node/install.sh"
 root=/etc/xboard-node
 conf=$root/config.yml
@@ -216,13 +216,17 @@ inspect() {
     copy_sha=none
     if [ -f "$self" ]; then copy_sha=$(digest "$self"); fi
     case $node_sha:$cli_sha in
-        dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c:6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1)
+        f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f:a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931)
             [ -s "$self" ] || preserve "Missing installed script"
             if [ "$0" != "$self" ]; then
                 actual=$(printf '%s\n' "$qmm_program" | sha256sum)
                 [ "$copy_sha" = "${actual%% *}" ] || preserve "Installed script differs"
             fi
             kind=current ;;
+        # Published QMM rc1 pair with its installed script.
+        dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c:6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1)
+            [ "$copy_sha" = 059cdf244ec7ca1c624edf302e659de9f791ae5ddfb7812198fddebebc3e1e59 ] || preserve "Installed rc1 script differs"
+            kind=previous ;;
         # Official upstream v1.13 release pair and fixed-source v1.13 build pair.
         55bf71fa9d9f2048d3255ae7c0af929a41897ca7743f6ead34132a6ca4c79043:8ec7b9bbf0abb99a9c24b1b3ceef1ed5496f458e7dc22b09c33b098d5b2aad9e|\
         2a9ead07aec4db99e4b8ecfbc90dca75d6bb8a4db5753fc82f2c804226d156c0:74b47cbf6dcff71e9eef9dac6e94b7ae6fcc6612568bbbdcbba03aa7d19985cf)
@@ -231,7 +235,7 @@ inspect() {
         *) preserve "Unknown, modified or newer node/manager pair" ;;
     esac
     if [ "$init" = openrc ]; then
-        [ "$kind" = current ] && [ "$(cat "$service")" = "$(unit_text)" ] || preserve "Unknown OpenRC service"
+        { [ "$kind" = current ] || [ "$kind" = previous ]; } && [ "$(cat "$service")" = "$(unit_text)" ] || preserve "Unknown OpenRC service"
     else
         unit_sha=$(while IFS= read -r line || [ -n "$line" ]; do
             case "$line" in ''|'#'*) continue ;; esac
@@ -245,7 +249,7 @@ usage() {
     cat <<'HELP'
 Xboard-Node-QMM for Linux amd64 / systemd or Alpine OpenRC
   check (default, read-only) | [install] [--mode machine|node] --panel URL --token TOKEN (--machine-id ID | --node-id ID)
-  upgrade [--version latest|1.0-rc1] | status | uninstall [--purge] [--yes] | help
+  upgrade [--version latest|1.0-rc2] | status | uninstall [--purge] [--yes] | help
   -a/--api --panel, -t --token (or XBOARD_INSTALL_TOKEN), -n --node-id
   Prefer XBOARD_INSTALL_TOKEN_FILE (root-owned, mode 0600) when no --token is supplied.
   -T/--node-type TYPE, -k/--kernel singbox|xray, --health-port PORT (0 disables)
@@ -439,10 +443,10 @@ main() {
             echo "Installer: QMM $release"
             if [ ! -e "$cli" ]; then echo "Not installed"; return; fi
             require_commands sha256sum
-            [ ! -L "$cli" ] && [ "$(digest "$cli")" = 6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1 ] || preserve "Unrecognized installed manager"
+            [ ! -L "$cli" ] && [ "$(digest "$cli")" = a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931 ] || preserve "Unrecognized installed manager"
             read_platform
             "$cli" status
-            if [ "$(digest "$node")" = dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c ] && running_node; then echo "Running QMM $release"; else echo "Running version unverified"; return 1; fi
+            if [ "$(digest "$node")" = f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f ] && running_node; then echo "Running QMM $release"; else echo "Running version unverified"; return 1; fi
             return ;;
     esac
     [ "$version" = latest ] || [ "$version" = "$release" ] || fail "Unsupported QMM version. Use the matching installer"
@@ -487,8 +491,8 @@ main() {
         *) check_intent ;;
     esac
     if [ "$kind" = current ]; then
-        [ -z "$local_node" ] || [ "$(digest "$local_node")" = dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c ] || preserve "Local node mismatch"
-        [ -z "$local_cli" ] || [ "$(digest "$local_cli")" = 6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1 ] || preserve "Local manager mismatch"
+        [ -z "$local_node" ] || [ "$(digest "$local_node")" = f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f ] || preserve "Local node mismatch"
+        [ -z "$local_cli" ] || [ "$(digest "$local_cli")" = a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931 ] || preserve "Local manager mismatch"
         if [ "$force" = 0 ]; then
             probe=$cli
             if [ "$action" = install ]; then prepare_config; fi
@@ -508,9 +512,9 @@ main() {
     trap 'exit 130' INT TERM HUP
     probe=$cli
     if [ "$kind" != current ]; then
-        echo "Private preview. Sources and notices: xboard-node-source.tar.gz (MPL-2.0, GPL-3)"
-        stage_binary xboard-node "$local_node" 'dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c'
-        stage_binary xbctl "$local_cli" '6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1'
+        echo "Release candidate. Sources and notices: xboard-node-source.tar.gz (MPL-2.0, GPL-3)"
+        stage_binary xboard-node "$local_node" 'f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f'
+        stage_binary xbctl "$local_cli" 'a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931'
         "$stage/xboard-node" -v
         "$stage/xbctl" version
         files="$node $cli $link $self"
