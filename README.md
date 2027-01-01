@@ -48,3 +48,36 @@ wget -qO- https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/insta
 ```
 
 单节点模式也只换前缀，保留面板给出的 `--mode node`、`--node-id` 和其余参数。详见 [Xboard-Node-QMM 安装与升级说明](xboard-node/README.md)。
+
+## 从官方 Xboard-Node v1.13 直接升级到 QMM 1.0 rc3
+
+在原节点服务器的 root 终端执行下面的完整命令。无需先卸载，也无需重新输入面板地址、令牌、机器编号或节点编号。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/xboard-node-v1.0-rc3/xboard-node/install.sh | sh -s -- upgrade
+```
+
+命令固定安装 QMM 1.0 rc3。安装脚本保留现有面板绑定、配置和凭据，备份原程序后替换节点程序及管理工具。首次切换会短暂重启代理服务，现有连接可能断开。同一版本健康时重复执行不会重启。
+
+### 适用条件
+
+- Linux x86_64（amd64），使用 systemd，已安装 curl 和可信根证书。已在 Debian 12 验证。
+- 通过官方脚本标准安装的 v1.13，节点程序和 `xbctl` 必须是安装脚本可识别的配套版本，配置与凭据完整。
+- `xboard-node` 服务正在运行且已启用开机自启，服务定义可识别，没有额外的 systemd 覆盖配置。
+
+**升级前只读检查**（可选）
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/xboard-node-v1.0-rc3/xboard-node/install.sh | sh -s -- check
+```
+
+看到 `Installation: stock` 且检查成功，表示脚本识别了原版安装。如检查报错，请先核对原因，保留原服务。其他版本、自行修改的程序和非标准安装不能保证直接升级。
+
+**升级后验证**
+
+```sh
+sh /etc/xboard-node/install.sh status
+xbctl health
+```
+
+确认在服版本为 `1.0-rc3`，健康检查返回 `ok`。
