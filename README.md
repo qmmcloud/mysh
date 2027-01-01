@@ -51,7 +51,7 @@ wget -qO- https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/insta
 
 ## 从官方 Xboard-Node v1.13 直接升级到 QMM 1.0 rc3
 
-在原服务器的 root 终端执行下面的完整命令，无需卸载或重新输入面板参数。使用 `main` 上的新版安装脚本，`--version 1.0-rc3` 指定节点版本。旧发布标签中的脚本不支持下方的内存配置。
+在原服务器的 root 终端执行下面的完整命令，无需卸载或重新输入面板参数。使用 `main` 上的新版安装脚本，`--version 1.0-rc3` 指定节点版本。请使用下方公开地址，旧发布标签中的脚本没有这次兼容性修复。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/install.sh | sh -s -- upgrade --version 1.0-rc3
@@ -70,15 +70,9 @@ curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/inst
 - Linux x86_64（amd64），使用 systemd，已安装 curl 和可信根证书。
 - 原版 v1.13 的节点程序与 `xbctl` 为脚本能识别的配套版本，配置与凭据完整。
 - 服务正在运行且已启用开机自启，主服务文件可识别，systemd 已加载当前配置。
-- 支持无额外配置，或仅有一个位于 `/etc/systemd/system/xboard-node.service.d/` 的普通 `.conf` 文件。目录和文件须归 root 所有，组和其他用户不可写，不得为符号链接。
-
-额外配置仅支持以下三行，`340MiB` 也可以是 `600MiB`。按文件完整内容匹配（含末尾换行）。升级会保留已有设置，无需创建该文件。其他覆盖项、额外指令、修改启动命令均会阻止升级。
-
-```ini
-[Service]
-Environment="GOMEMLIMIT=340MiB"
-OOMScoreAdjust=-500
-```
+- 支持没有附加配置，或有一份、多份 systemd 附加配置（drop-in）。文件和所在目录须归 root 所有，组和其他用户不可写，不能是符号链接。
+- 已有的内存限制、文件句柄限制、重启间隔等设置原样保留。无需新增、删除或修改这些设置。脚本不限制内存值，也不比较附加配置的文本、注释或排列顺序。
+- 有附加配置时，脚本检查 systemd 合并后实际采用的启动命令。服务应由 root 在 `/etc/xboard-node` 下运行 `/usr/local/bin/xboard-node -c /etc/xboard-node/config.yml`，沿用原版的凭据文件设置。自定义启停命令、其他配置路径或更换服务用户等情况会在切换前停止，并提示冲突原因。
 
 **升级前只读检查**
 
@@ -86,7 +80,7 @@ OOMScoreAdjust=-500
 curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/install.sh | sh -s -- check --version 1.0-rc3
 ```
 
-确认出现 `Installation: stock` 且检查成功。检查报错时保留原服务，先核对原因，不要删除内存保护设置。
+确认出现 `Installation: stock` 且检查成功。检查报错时保留原服务，先核对原因，不要为通过检查而删除现有配置。
 
 **升级后验证**
 

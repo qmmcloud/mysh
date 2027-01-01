@@ -188,25 +188,39 @@ UNIT
     fi
 }
 
-# Allow one root-managed memory policy, never arbitrary systemd overrides.
-# Compare complete file bytes, including section boundaries and newlines.
-memory_policy() {
-    [ -f "$service" ] && [ -f "$1" ] && [ ! -L "$1" ] && [ ! -L "$service.d" ] || return 1
-    case "$1" in "$service.d/"*.conf) ;; *) return 1 ;; esac
-    name=${1##*/}
-    case "$name" in *[!A-Za-z0-9_.-]*) return 1 ;; esac
-    [ "$1" = "$service.d/$name" ] || return 1
-    for path in "$service.d" "$1"; do
-        [ "$(stat -c %u "$path")" = 0 ] || return 1
-        perms=$(stat -c %a "$path") || return 1
-        [ "$((0$perms & 0022))" -eq 0 ] || return 1
+# Preserve existing drop-ins. Ask systemd about the merged unit instead of
+# interpreting local settings or matching particular resource limits.
+check_overrides() {
+    [ -f "$service" ] || preserve "Unexpected systemd overrides without an installed service"
+    # DropInPaths is a space-separated list. Never expand wildcards from it.
+    set -f
+    set -- $1
+    set +f
+    [ "$#" -gt 0 ] || preserve "Cannot identify systemd override paths"
+    for drop do
+        case "$drop" in /*.conf) ;; *) preserve "Cannot identify systemd override path" ;; esac
+        [ -f "$drop" ] || preserve "Missing systemd override file"
+        for path in "${drop%/*}" "$drop"; do
+            [ ! -L "$path" ] && [ "$(stat -c %u "$path")" = 0 ] ||
+                preserve "Unsafe systemd override owner or symlink"
+            perms=$(stat -c %a "$path") || preserve "Cannot check systemd override permissions"
+            [ "$((0$perms & 0022))" -eq 0 ] || preserve "Writable systemd override or directory"
+        done
     done
-    actual_policy=$(digest "$1") || return 1
-    for mib in 340 600; do
-        policy=$(printf '[Service]\nEnvironment="GOMEMLIMIT=%sMiB"\nOOMScoreAdjust=-500\n' "$mib" | sha256sum) || return 1
-        [ "$actual_policy" != "${policy%% *}" ] || return 0
-    done
-    return 1
+    start=$(systemctl show -p ExecStart --value "$unit") || preserve "Cannot check ExecStart"
+    case "$start" in
+        "{ path=$node ; argv[]=$node -c $conf ; ignore_errors=no ; "*) ;;
+        *) preserve "ExecStart differs from the standard node command or config path" ;;
+    esac
+    hooks=$(systemctl show --value -p ExecCondition -p ExecStartPre -p ExecStartPost \
+        -p ExecStop -p ExecStopPost "$unit") || preserve "Cannot check service hooks"
+    [ -z "$hooks" ] || preserve "Custom service start or stop hooks"
+    [ "$(systemctl show -p WorkingDirectory "$unit")" = "WorkingDirectory=$root" ] ||
+        preserve "Unexpected service working directory"
+    [ "$(systemctl show -p EnvironmentFiles "$unit")" = "EnvironmentFiles=$root/credentials.env (ignore_errors=yes)" ] ||
+        preserve "Unexpected service credential file settings"
+    user=$(systemctl show -p User "$unit") || preserve "Cannot check service user"
+    case "$user" in User=|User=root|User=0) ;; *) preserve "Unexpected service user" ;; esac
 }
 
 inspect() {
@@ -234,7 +248,7 @@ inspect() {
                 preserve "Service definition changed on disk"
         fi
         if [ "$drops" != DropInPaths= ]; then
-            memory_policy "${drops#DropInPaths=}" || preserve "Unrecognized systemd override"
+            check_overrides "${drops#DropInPaths=}"
         fi
     else
         [ ! -e /etc/conf.d/xboard-node ] && [ ! -e /etc/systemd/system/xboard-node.service ] ||
@@ -265,9 +279,9 @@ inspect() {
             [ -s "$self" ] || preserve "Missing installed script"
             if [ "$0" != "$self" ]; then
                 actual=$(printf '%s\n' "$qmm_program" | sha256sum)
-                # The first rc3 shipped the same binaries with an earlier installer.
+                # Earlier rc3 installers shipped the same binaries.
                 case "$copy_sha" in
-                    "${actual%% *}"|226ebcd535a92b0327f1bc7d0bc761caad4f04640257808840979020dbe9441c) ;;
+                    "${actual%% *}"|a21564ff2e4651d00073183aa116596cb2a2114f3044e9af5f8849561128938b|226ebcd535a92b0327f1bc7d0bc761caad4f04640257808840979020dbe9441c) ;;
                     *) preserve "Installed script differs" ;;
                 esac
             fi
