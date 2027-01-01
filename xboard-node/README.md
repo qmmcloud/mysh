@@ -24,6 +24,8 @@ wget -qO- https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/insta
 
 ## 检查与升级
 
+官方 v1.13 可用新版公开脚本原地升级，保留已识别的 systemd 内存设置。请参阅[完整命令、内存配置要求及只读预检](../README.md#从官方-xboard-node-v113-直接升级到-qmm-10-rc3)。仅在明确不需要备份和自动恢复时，给 `upgrade` 加 `--no-rollback`。
+
 - 直接下载脚本至受保护目录，用 `sh install.sh check` 只读预检。自动化场景请用 `下载命令 && sh install.sh ...` 明确捕获下载错误。管道退出码可能只反映最后一个命令。
 - 运行 `xbctl health` 和 `sh /etc/xboard-node/install.sh status` 确认在服版本。已有 rc1 / rc2 可以重跑上面的完整命令，或使用 `xbctl upgrade`。旧版本本地升级入口需要 curl，缺少时请从上面的公网入口重跑。
 - 仅接管安装脚本能识别的完整版本。已有相同目标会保留配置和凭据。同版健康时不重启。使用 `xbctl uninstall` 卸载，默认保留配置和流量数据。

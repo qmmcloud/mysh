@@ -28,7 +28,7 @@ self=$root/install.sh
 action="" mode="" panel="" machine="" id="" local_node="" local_cli=""
 token=${XBOARD_INSTALL_TOKEN:-}
 unset XBOARD_INSTALL_TOKEN
-version=latest kernel=singbox port=65530 force=0 purge=0 yes=0
+version=latest kernel=singbox port=65530 force=0 purge=0 yes=0 no_rollback=0
 node_type="" memlimit="" gogc="" init=systemd
 stage="" backup="" armed=0 replacing=0 probe="" files=""
 fail() { echo "Xboard-Node-QMM: $1" >&2; exit 1; }
@@ -188,6 +188,27 @@ UNIT
     fi
 }
 
+# Allow one root-managed memory policy, never arbitrary systemd overrides.
+# Compare complete file bytes, including section boundaries and newlines.
+memory_policy() {
+    [ -f "$service" ] && [ -f "$1" ] && [ ! -L "$1" ] && [ ! -L "$service.d" ] || return 1
+    case "$1" in "$service.d/"*.conf) ;; *) return 1 ;; esac
+    name=${1##*/}
+    case "$name" in *[!A-Za-z0-9_.-]*) return 1 ;; esac
+    [ "$1" = "$service.d/$name" ] || return 1
+    for path in "$service.d" "$1"; do
+        [ "$(stat -c %u "$path")" = 0 ] || return 1
+        perms=$(stat -c %a "$path") || return 1
+        [ "$((0$perms & 0022))" -eq 0 ] || return 1
+    done
+    actual_policy=$(digest "$1") || return 1
+    for mib in 340 600; do
+        policy=$(printf '[Service]\nEnvironment="GOMEMLIMIT=%sMiB"\nOOMScoreAdjust=-500\n' "$mib" | sha256sum) || return 1
+        [ "$actual_policy" != "${policy%% *}" ] || return 0
+    done
+    return 1
+}
+
 inspect() {
     kind=fresh
     [ ! -L "$root" ] && [ ! -L "$root/backups" ] || preserve "Unexpected configuration symlink"
@@ -206,8 +227,15 @@ inspect() {
         fragment=$(systemctl show -p FragmentPath "$unit") || preserve "Cannot query systemd"
         expected=
         if [ -e "$service" ]; then expected=$service; fi
-        [ "$fragment" = "FragmentPath=$expected" ] && [ "$(systemctl show -p DropInPaths "$unit")" = DropInPaths= ] ||
-            preserve "Service managed elsewhere or uses overrides"
+        [ "$fragment" = "FragmentPath=$expected" ] || preserve "Service managed elsewhere"
+        drops=$(systemctl show -p DropInPaths "$unit") || preserve "Cannot query systemd overrides"
+        if [ -n "$expected" ]; then
+            [ "$(systemctl show -p NeedDaemonReload "$unit")" = NeedDaemonReload=no ] ||
+                preserve "Service definition changed on disk"
+        fi
+        if [ "$drops" != DropInPaths= ]; then
+            memory_policy "${drops#DropInPaths=}" || preserve "Unrecognized systemd override"
+        fi
     else
         [ ! -e /etc/conf.d/xboard-node ] && [ ! -e /etc/systemd/system/xboard-node.service ] ||
             preserve "External service definition"
@@ -237,7 +265,11 @@ inspect() {
             [ -s "$self" ] || preserve "Missing installed script"
             if [ "$0" != "$self" ]; then
                 actual=$(printf '%s\n' "$qmm_program" | sha256sum)
-                [ "$copy_sha" = "${actual%% *}" ] || preserve "Installed script differs"
+                # The first rc3 shipped the same binaries with an earlier installer.
+                case "$copy_sha" in
+                    "${actual%% *}"|226ebcd535a92b0327f1bc7d0bc761caad4f04640257808840979020dbe9441c) ;;
+                    *) preserve "Installed script differs" ;;
+                esac
             fi
             kind=current ;;
         # Published QMM rc2 pair with its installed script.
@@ -270,7 +302,7 @@ usage() {
     cat <<'HELP'
 Xboard-Node-QMM for Linux amd64 / systemd or Alpine OpenRC
   check (default, read-only) | [install] [--mode machine|node] --panel URL --token TOKEN (--machine-id ID | --node-id ID)
-  upgrade [--version latest|1.0-rc3] | status | uninstall [--purge] [--yes] | help
+  upgrade [--version latest|1.0-rc3] [--no-rollback] | status | uninstall [--purge] [--yes] | help
   -a/--api --panel, -t --token (or XBOARD_INSTALL_TOKEN), -n --node-id
   Use sh from a root shell. HTTPS downloads use curl or supported wget.
   Prefer XBOARD_INSTALL_TOKEN_FILE (root-owned, mode 0600) when no --token is supplied.
@@ -304,6 +336,7 @@ parse() {
             --xbctl-binary) local_cli=${2:?}; shift ;;
             --force-reconfigure) force=1 ;;
             --purge) purge=1 ;;
+            --no-rollback) no_rollback=1 ;;
             --yes|-y) yes=1 ;;
             *) fail "Unknown option. See --help" ;;
         esac
@@ -463,6 +496,7 @@ uninstall() {
 
 main() {
     parse "$@"
+    [ "$no_rollback" = 0 ] || [ "$action" = upgrade ] || fail "Use --no-rollback only with upgrade"
     case $action in
         help) usage; return ;;
         status)
@@ -559,8 +593,12 @@ main() {
     inspect
     [ "$kind" = "$before" ] || preserve "Installation changed during staging"
     if [ -f "$service" ]; then check_intent; replacing=1; fi
-    snapshot
-    armed=1
+    if [ "$no_rollback" = 0 ]; then
+        snapshot
+        armed=1
+    else
+        echo "Upgrade without backup or automatic rollback"
+    fi
     if [ "$replacing" = 1 ]; then manage stop; fi
     for path in $files; do
         case $path in
@@ -573,7 +611,7 @@ main() {
     enabled || fail "Autostart verification failed"
     healthy "$cli" || fail "Startup check failed"
     armed=0
-    echo "Xboard-Node-QMM $release installed. Backup: $backup"
+    echo "Xboard-Node-QMM $release installed.${backup:+ Backup: $backup}"
 }
 main "$@"
 

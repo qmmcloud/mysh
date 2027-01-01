@@ -51,27 +51,42 @@ wget -qO- https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/insta
 
 ## 从官方 Xboard-Node v1.13 直接升级到 QMM 1.0 rc3
 
-在原节点服务器的 root 终端执行下面的完整命令。无需先卸载，也无需重新输入面板地址、令牌、机器编号或节点编号。
+在原服务器的 root 终端执行下面的完整命令，无需卸载或重新输入面板参数。使用 `main` 上的新版安装脚本，`--version 1.0-rc3` 指定节点版本。旧发布标签中的脚本不支持下方的内存配置。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/xboard-node-v1.0-rc3/xboard-node/install.sh | sh -s -- upgrade
+curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/install.sh | sh -s -- upgrade --version 1.0-rc3
 ```
 
-命令固定安装 QMM 1.0 rc3。安装脚本保留现有面板绑定、配置和凭据，备份原程序后替换节点程序及管理工具。首次切换会短暂重启代理服务，现有连接可能断开。同一版本健康时重复执行不会重启。
+安装脚本保留面板绑定、配置、凭据和服务设置。首次升级会短暂重启代理服务，现有连接可能断开。同版健康时重复执行不会重启。
+
+默认会备份并在升级失败时尝试恢复。**如需跳过备份和自动回退**，只执行下方这条命令。切换后若启动失败，服务可能保持停机，需要人工处理。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/install.sh | sh -s -- upgrade --version 1.0-rc3 --no-rollback
+```
 
 ### 适用条件
 
-- Linux x86_64（amd64），使用 systemd，已安装 curl 和可信根证书。已在 Debian 12 验证。
-- 通过官方脚本标准安装的 v1.13，节点程序和 `xbctl` 必须是安装脚本可识别的配套版本，配置与凭据完整。
-- `xboard-node` 服务正在运行且已启用开机自启，服务定义可识别，没有额外的 systemd 覆盖配置。
+- Linux x86_64（amd64），使用 systemd，已安装 curl 和可信根证书。
+- 原版 v1.13 的节点程序与 `xbctl` 为脚本能识别的配套版本，配置与凭据完整。
+- 服务正在运行且已启用开机自启，主服务文件可识别，systemd 已加载当前配置。
+- 支持无额外配置，或仅有一个位于 `/etc/systemd/system/xboard-node.service.d/` 的普通 `.conf` 文件。目录和文件须归 root 所有，组和其他用户不可写，不得为符号链接。
 
-**升级前只读检查**（可选）
+额外配置仅支持以下三行，`340MiB` 也可以是 `600MiB`。按文件完整内容匹配（含末尾换行）。升级会保留已有设置，无需创建该文件。其他覆盖项、额外指令、修改启动命令均会阻止升级。
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/xboard-node-v1.0-rc3/xboard-node/install.sh | sh -s -- check
+```ini
+[Service]
+Environment="GOMEMLIMIT=340MiB"
+OOMScoreAdjust=-500
 ```
 
-看到 `Installation: stock` 且检查成功，表示脚本识别了原版安装。如检查报错，请先核对原因，保留原服务。其他版本、自行修改的程序和非标准安装不能保证直接升级。
+**升级前只读检查**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/install.sh | sh -s -- check --version 1.0-rc3
+```
+
+确认出现 `Installation: stock` 且检查成功。检查报错时保留原服务，先核对原因，不要删除内存保护设置。
 
 **升级后验证**
 
