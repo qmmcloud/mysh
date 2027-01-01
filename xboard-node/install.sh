@@ -14,8 +14,8 @@ set +x
 set -eu
 umask 077
 repo='qmmcloud/mysh'
-release='1.0-rc2'
-assets="https://github.com/$repo/releases/download/xboard-node-v1.0-rc2"
+release='1.0-rc3'
+assets="https://github.com/$repo/releases/download/xboard-node-v1.0-rc3"
 entry="https://raw.githubusercontent.com/$repo/main/xboard-node/install.sh"
 root=/etc/xboard-node
 conf=$root/config.yml
@@ -73,19 +73,36 @@ read_platform() {
     echo "System: $os $os_version / $init; installer: QMM $release"
 }
 
+# Prefer curl. Alpine ships BusyBox wget with ssl_client. Never retry
+# certificate or network failures through a different downloader.
+choose_downloader() {
+    if command -v curl >/dev/null; then fetch_tool=curl
+    elif command -v wget >/dev/null; then
+        case "$os" in
+            alpine) command -v ssl_client >/dev/null || return 1 ;;
+            debian) case $(wget --version 2>/dev/null) in *+https*) ;; *) return 1 ;; esac ;;
+            *) return 1 ;;
+        esac
+        fetch_tool=wget
+    else return 1; fi
+    case "$os" in
+        alpine|debian) [ -s /etc/ssl/certs/ca-certificates.crt ] || return 1 ;;
+    esac
+}
+
 need_download() {
-    if command -v curl >/dev/null; then return; fi
+    choose_downloader && return 0
     if [ "$action" != check ]; then
         case "$os:${os_version%%.*}" in
             debian:12|debian:13)
                 require_commands apt-get
                 DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
-                    -o Acquire::https::Timeout=20 -y --no-install-recommends --no-upgrade --no-remove install curl ||
-                    fail "Could not install curl from configured repositories. Supply both local files" ;;
-            alpine:*) require_commands apk; apk add curl || fail "Could not install curl. Supply both local files" ;;
+                    -o Acquire::https::Timeout=20 -y --no-install-recommends --no-upgrade --no-remove install curl ca-certificates ||
+                    fail "Could not install HTTPS tools. Check apt sources and package indexes" ;;
+            alpine:*) require_commands apk; apk add --no-cache curl ca-certificates || fail "Could not install HTTPS tools" ;;
         esac
     fi
-    require_commands curl
+    choose_downloader || fail "Need curl or HTTPS wget and CA certificates. Install curl and ca-certificates or supply both local files"
 }
 
 # Keep the real service manager in charge. OpenRC must not inherit the installer lock.
@@ -216,13 +233,17 @@ inspect() {
     copy_sha=none
     if [ -f "$self" ]; then copy_sha=$(digest "$self"); fi
     case $node_sha:$cli_sha in
-        f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f:a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931)
+        acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60:8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7)
             [ -s "$self" ] || preserve "Missing installed script"
             if [ "$0" != "$self" ]; then
                 actual=$(printf '%s\n' "$qmm_program" | sha256sum)
                 [ "$copy_sha" = "${actual%% *}" ] || preserve "Installed script differs"
             fi
             kind=current ;;
+        # Published QMM rc2 pair with its installed script.
+        f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f:a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931)
+            [ "$copy_sha" = 4fa84ac82a5fdb96fd90298e5f5544d54fc600479e77a2d3c271b66538096a33 ] || preserve "Installed rc2 script differs"
+            kind=previous ;;
         # Published QMM rc1 pair with its installed script.
         dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c:6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1)
             [ "$copy_sha" = 059cdf244ec7ca1c624edf302e659de9f791ae5ddfb7812198fddebebc3e1e59 ] || preserve "Installed rc1 script differs"
@@ -249,8 +270,9 @@ usage() {
     cat <<'HELP'
 Xboard-Node-QMM for Linux amd64 / systemd or Alpine OpenRC
   check (default, read-only) | [install] [--mode machine|node] --panel URL --token TOKEN (--machine-id ID | --node-id ID)
-  upgrade [--version latest|1.0-rc2] | status | uninstall [--purge] [--yes] | help
+  upgrade [--version latest|1.0-rc3] | status | uninstall [--purge] [--yes] | help
   -a/--api --panel, -t --token (or XBOARD_INSTALL_TOKEN), -n --node-id
+  Use sh from a root shell. HTTPS downloads use curl or supported wget.
   Prefer XBOARD_INSTALL_TOKEN_FILE (root-owned, mode 0600) when no --token is supplied.
   -T/--node-type TYPE, -k/--kernel singbox|xray, --health-port PORT (0 disables)
   --gomemlimit SIZE, --gogc N, --binary PATH, --xbctl-binary PATH
@@ -291,8 +313,12 @@ parse() {
 }
 
 download() {
-    curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
-        --max-time 300 --retry 2 -o "$2" "$1" || fail "HTTPS download failed. Check network, system CA trust and release files"
+    case $fetch_tool in
+        curl) curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+                  --max-time 300 --retry 2 -o "$2" "$1" ;;
+        wget) wget -q -T 60 -O "$2" "$1" ;;
+        *) fail "No HTTPS downloader selected" ;;
+    esac || fail "HTTPS download failed. Check network, system CA trust and release files"
 }
 stage_binary() {
     pending=$stage/$1.pending
@@ -443,14 +469,15 @@ main() {
             echo "Installer: QMM $release"
             if [ ! -e "$cli" ]; then echo "Not installed"; return; fi
             require_commands sha256sum
-            [ ! -L "$cli" ] && [ "$(digest "$cli")" = a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931 ] || preserve "Unrecognized installed manager"
+            [ ! -L "$cli" ] && [ "$(digest "$cli")" = 8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7 ] || preserve "Unrecognized installed manager"
             read_platform
             "$cli" status
-            if [ "$(digest "$node")" = f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f ] && running_node; then echo "Running QMM $release"; else echo "Running version unverified"; return 1; fi
+            if [ "$(digest "$node")" = acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60 ] && running_node; then echo "Running QMM $release"; else echo "Running version unverified"; return 1; fi
             return ;;
     esac
     [ "$version" = latest ] || [ "$version" = "$release" ] || fail "Unsupported QMM version. Use the matching installer"
-    [ "$(id -u)" = 0 ] || fail "Run as root to check protected installation files"
+    require_commands id
+    [ "$(id -u)" = 0 ] || fail "Run from a root shell (su -). sudo is not required"
     require_commands flock rm stat sha256sum cat
     read_platform
     if [ "$action" = install ]; then validate_request
@@ -468,7 +495,8 @@ main() {
     fi
     if [ "$action" = upgrade ] && [ "$version" = latest ] && [ -z "$local_node$local_cli" ] && [ "$0" = "$self" ]; then
         check_intent
-        require_commands mktemp curl
+        require_commands mktemp
+        need_download
         stage=$(mktemp -d)
         trap finish EXIT
         download "$entry" "$stage/entry"
@@ -491,8 +519,8 @@ main() {
         *) check_intent ;;
     esac
     if [ "$kind" = current ]; then
-        [ -z "$local_node" ] || [ "$(digest "$local_node")" = f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f ] || preserve "Local node mismatch"
-        [ -z "$local_cli" ] || [ "$(digest "$local_cli")" = a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931 ] || preserve "Local manager mismatch"
+        [ -z "$local_node" ] || [ "$(digest "$local_node")" = acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60 ] || preserve "Local node mismatch"
+        [ -z "$local_cli" ] || [ "$(digest "$local_cli")" = 8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7 ] || preserve "Local manager mismatch"
         if [ "$force" = 0 ]; then
             probe=$cli
             if [ "$action" = install ]; then prepare_config; fi
@@ -513,8 +541,8 @@ main() {
     probe=$cli
     if [ "$kind" != current ]; then
         echo "Release candidate. Sources and notices: xboard-node-source.tar.gz (MPL-2.0, GPL-3)"
-        stage_binary xboard-node "$local_node" 'f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f'
-        stage_binary xbctl "$local_cli" 'a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931'
+        stage_binary xboard-node "$local_node" 'acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60'
+        stage_binary xbctl "$local_cli" '8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7'
         "$stage/xboard-node" -v
         "$stage/xbctl" version
         files="$node $cli $link $self"
