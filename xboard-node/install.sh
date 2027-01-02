@@ -15,6 +15,8 @@ set -eu
 umask 077
 repo='qmmcloud/mysh'
 release='1.0-rc3'
+node_digest=acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60
+cli_digest=8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7
 assets="https://github.com/$repo/releases/download/xboard-node-v1.0-rc3"
 entry="https://raw.githubusercontent.com/$repo/main/xboard-node/install.sh"
 root=/etc/xboard-node
@@ -138,7 +140,6 @@ running_node() {
     [ "/proc/$pid/exe" -ef "$node" ]
 }
 check_intent() {
-    enabled || preserve "Service disabled"
     running_node || preserve "Service stopped or running another executable"
 }
 
@@ -229,6 +230,31 @@ check_systemd_start() {
     case "$user" in User=|User=root|User=0) ;; *) preserve "Unexpected service user" ;; esac
 }
 
+identify_pair() {
+    node_sha=$(digest "$node")
+    cli_sha=$(digest "$cli")
+    case $node_sha:$cli_sha in
+        "$node_digest":"$cli_digest")
+            kind=current installed="QMM $release" ;;
+        # Published QMM rc2 pair.
+        f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f:a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931)
+            kind=previous installed='QMM 1.0-rc2' ;;
+        # Published QMM rc1 pair.
+        dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c:6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1)
+            kind=previous installed='QMM 1.0-rc1' ;;
+        # Official upstream v1.13 release pair and fixed-source v1.13 build pair.
+        55bf71fa9d9f2048d3255ae7c0af929a41897ca7743f6ead34132a6ca4c79043:8ec7b9bbf0abb99a9c24b1b3ceef1ed5496f458e7dc22b09c33b098d5b2aad9e|\
+        2a9ead07aec4db99e4b8ecfbc90dca75d6bb8a4db5753fc82f2c804226d156c0:74b47cbf6dcff71e9eef9dac6e94b7ae6fcc6612568bbbdcbba03aa7d19985cf)
+            kind=stock installed='Xboard-Node v1.13' ;;
+        *) kind=unknown installed=unknown ;;
+    esac
+}
+
+management_status() {
+    [ -L "$link" ] && [ "$link" -ef "$cli" ] || echo "Incomplete installation: missing or conflicting $link" >&2
+    [ -s "$self" ] || echo "Incomplete installation: missing $self" >&2
+}
+
 inspect() {
     kind=fresh
     [ ! -L "$root" ] && [ ! -L "$root/backups" ] || preserve "Unexpected configuration symlink"
@@ -279,26 +305,16 @@ inspect() {
         fi
         return 0
     fi
-    [ -x "$cli" ] && [ -x "$node" ] && [ -L "$link" ] && [ "$link" -ef "$cli" ] && [ -s "$conf" ] &&
+    if [ -e "$link" ] || [ -L "$link" ]; then
+        [ -L "$link" ] && [ "$link" -ef "$cli" ] || preserve "Conflicting $link"
+    fi
+    [ -x "$cli" ] && [ -x "$node" ] && [ -s "$conf" ] &&
         { [ -s "$root/credentials.env" ] || [ "$action" = uninstall ]; } || preserve "Incomplete installation"
-    node_sha=$(digest "$node")
-    cli_sha=$(digest "$cli")
-    case $node_sha:$cli_sha in
-        acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60:8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7)
-            [ -s "$self" ] || preserve "Missing installed script"
-            kind=current ;;
-        # Published QMM rc2 pair.
-        f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f:a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931)
-            kind=previous ;;
-        # Published QMM rc1 pair.
-        dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c:6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1)
-            kind=previous ;;
-        # Official upstream v1.13 release pair and fixed-source v1.13 build pair.
-        55bf71fa9d9f2048d3255ae7c0af929a41897ca7743f6ead34132a6ca4c79043:8ec7b9bbf0abb99a9c24b1b3ceef1ed5496f458e7dc22b09c33b098d5b2aad9e|\
-        2a9ead07aec4db99e4b8ecfbc90dca75d6bb8a4db5753fc82f2c804226d156c0:74b47cbf6dcff71e9eef9dac6e94b7ae6fcc6612568bbbdcbba03aa7d19985cf)
-            kind=stock ;;
-        *) preserve "Unknown, modified or newer node/manager pair" ;;
-    esac
+    identify_pair
+    [ "$kind" != unknown ] || preserve "Unknown, modified or newer node/manager pair"
+    if [ "$kind" = current ] && [ "$action" != uninstall ]; then
+        management_status
+    fi
     if [ "$init" = openrc ]; then
         [ "$kind" != stock ] &&
             [ "$(grep '^command=' "$service")" = "command=$node" ] &&
@@ -509,13 +525,28 @@ main() {
     case $action in
         help) usage; return ;;
         status)
-            echo "Installer: QMM $release"
-            if [ ! -e "$cli" ]; then echo "Not installed"; return; fi
-            require_commands sha256sum
-            [ ! -L "$cli" ] && [ "$(digest "$cli")" = 8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7 ] || preserve "Unrecognized installed manager"
             read_platform
-            "$cli" status
-            if [ "$(digest "$node")" = acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60 ] && running_node; then echo "Running QMM $release"; else echo "Running version unverified"; return 1; fi
+            if [ ! -e "$node" ] && [ ! -e "$cli" ] && [ ! -e "$service" ] && [ ! -e "$conf" ] && [ ! -L "$link" ] && [ ! -e "$link" ] && [ ! -e "$root/install-meta.json" ]; then
+                echo "Not installed"
+                return
+            fi
+            if [ ! -f "$node" ] || [ ! -f "$cli" ] || [ -L "$node" ] || [ -L "$cli" ]; then
+                echo "Incomplete installation: check $node and $cli"
+                return 1
+            fi
+            require_commands sha256sum
+            identify_pair
+            echo "Installed: $installed"
+            [ "$kind" != unknown ] || { echo "Running version unverified"; return 1; }
+            [ -f "$service" ] && [ -s "$conf" ] && [ -x "$node" ] && [ -x "$cli" ] ||
+                echo "Incomplete installation: check service, configuration and executables"
+            if [ "$kind" = current ]; then
+                management_status
+                if [ -x "$cli" ]; then "$cli" status; fi
+            fi
+            if running_node; then echo "Running $installed"
+            elif active; then echo "Running version unverified"; return 1
+            else echo "Service stopped or unavailable"; fi
             return ;;
     esac
     [ "$version" = latest ] || [ "$version" = "$release" ] || fail "Unsupported QMM version. Use the matching installer"
@@ -554,7 +585,7 @@ main() {
     flock -n 9 || fail "Installer busy. Retry after the current operation"
     inspect
     if [ "$action" = uninstall ]; then
-        [ "$kind" = current ] || preserve "No verified QMM installation to remove"
+        case $kind in current|previous) ;; *) preserve "No verified QMM installation to remove" ;; esac
         uninstall
         return 0
     fi
@@ -563,13 +594,13 @@ main() {
         *) check_intent ;;
     esac
     if [ "$kind" = current ]; then
-        [ -z "$local_node" ] || [ "$(digest "$local_node")" = acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60 ] || preserve "Local node mismatch"
-        [ -z "$local_cli" ] || [ "$(digest "$local_cli")" = 8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7 ] || preserve "Local manager mismatch"
+        [ -z "$local_node" ] || [ "$(digest "$local_node")" = "$node_digest" ] || preserve "Local node mismatch"
+        [ -z "$local_cli" ] || [ "$(digest "$local_cli")" = "$cli_digest" ] || preserve "Local manager mismatch"
         if [ "$force" = 0 ]; then
             probe=$cli
             if [ "$action" = install ]; then prepare_config; fi
             "$cli" health || preserve "Service health check failed"
-            echo "Xboard-Node-QMM $release already installed and healthy"
+            echo "Xboard-Node-QMM $release service already running and healthy"
             return 0
         fi
     fi
@@ -585,8 +616,8 @@ main() {
     probe=$cli
     if [ "$kind" != current ]; then
         echo "Release candidate. Sources and notices: xboard-node-source.tar.gz (MPL-2.0, GPL-3)"
-        stage_binary xboard-node "$local_node" 'acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60'
-        stage_binary xbctl "$local_cli" '8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7'
+        stage_binary xboard-node "$local_node" "$node_digest"
+        stage_binary xbctl "$local_cli" "$cli_digest"
         "$stage/xboard-node" -v
         "$stage/xbctl" version
         files="$node $cli $link $self"
@@ -618,7 +649,7 @@ main() {
     done
     if [ "$replacing" = 0 ]; then reload_units; manage enable; fi
     manage start
-    enabled || fail "Autostart verification failed"
+    if [ "$replacing" = 0 ]; then enabled || fail "Autostart verification failed"; fi
     healthy "$cli" || fail "Startup check failed"
     armed=0
     echo "Xboard-Node-QMM $release installed.${backup:+ Backup: $backup}"

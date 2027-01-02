@@ -28,7 +28,17 @@ wget -qO- https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/insta
 
 - 直接下载脚本至受保护目录，用 `sh install.sh check` 只读预检。自动化场景请用 `下载命令 && sh install.sh ...` 明确捕获下载错误。管道退出码可能只反映最后一个命令。
 - 运行 `xbctl health` 和 `sh /etc/xboard-node/install.sh status` 确认在服版本。已有 rc1 / rc2 可以重跑上面的完整命令，或使用 `xbctl upgrade`。部分旧版需要 curl。如果本地安装器在下载前退出，请从公开入口重新执行升级。
-- 原版正常卸载后，可用公开脚本按原目标重装。已有配置和凭据会保留，残留的安装脚本会随安装更新。已有相同目标会保留配置和凭据。同版健康时不重启。使用 `xbctl uninstall` 卸载，默认保留配置和流量数据。
+- 原版正常卸载后，可用公开脚本按原目标重装。已有配置和凭据会保留，残留的安装脚本会随安装更新。
+- 同版且目标相同时，保留已有配置和凭据，服务健康时不重启。升级保留开机自启设置。已停止的服务不会被升级或启动。
 - rc3 在内存中把负的 WebSocket 握手超时恢复到 15 秒。旧的 -1 / 3600 / 3600 / 3600 组合改用默认重试间隔，最长基础间隔 60 秒，另有随机延迟。面板允许时会恢复推送。断开时保留轮询和流量上报。升级不会重写上述配置文件。
+
+## 查询状态与卸载
+
+本地管理入口可用时可执行 `xbctl uninstall`。要使用最新版脚本，请从上方公开地址下载 `install.sh`，在下载目录中执行相应命令。
+
+- `sh install.sh status` 可查询原版 v1.13 和 QMM rc1 / rc2 / rc3。请区分已安装版本和实际运行版本。程序缺失或版本无法识别时，脚本会提示异常。
+- `sh install.sh uninstall` 可直接卸载已识别的 QMM rc1 / rc2 / rc3，默认保留配置和流量数据。`--purge` 会删除全部本地数据。原版请使用原版卸载命令。
+
+缺少 `/usr/bin/xbctl` 快捷链接或 `/etc/xboard-node/install.sh` 时，仍可通过公开脚本升级或卸载。跨版本升级会重新写入这两个入口。同版健康时只提示缺失，保留现状。若快捷链接位置被其他文件占用，先核实归属。
 
 [下载 rc3 程序、完整源码、许可和 SHA256SUMS](https://github.com/qmmcloud/mysh/releases/tag/xboard-node-v1.0-rc3)。对应源码为附件 `xboard-node-source.tar.gz`。
