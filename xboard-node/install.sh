@@ -272,32 +272,19 @@ inspect() {
         { [ -s "$root/credentials.env" ] || [ "$action" = uninstall ]; } || preserve "Incomplete installation"
     node_sha=$(digest "$node")
     cli_sha=$(digest "$cli")
-    copy_sha=none
-    if [ -f "$self" ]; then copy_sha=$(digest "$self"); fi
     case $node_sha:$cli_sha in
         acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60:8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7)
             [ -s "$self" ] || preserve "Missing installed script"
-            if [ "$0" != "$self" ]; then
-                actual=$(printf '%s\n' "$qmm_program" | sha256sum)
-                # Earlier rc3 installers shipped the same binaries.
-                case "$copy_sha" in
-                    "${actual%% *}"|aded57386070b3cf29c92110a660870e91cbbf52def2513ecb93bd5f16a09612|f3b1d22a8e96aa0742f808b3a4af9206a8922f29030f08875f6794b954dece6a|a21564ff2e4651d00073183aa116596cb2a2114f3044e9af5f8849561128938b|226ebcd535a92b0327f1bc7d0bc761caad4f04640257808840979020dbe9441c) ;;
-                    *) preserve "Installed script differs" ;;
-                esac
-            fi
             kind=current ;;
-        # Published QMM rc2 pair with its installed script.
+        # Published QMM rc2 pair.
         f68f66c766add00589d3460b7b21e0811b5557ea0d1c06d6a0f7e8e4d16f3b0f:a744af46749b38977b234db94f574ea4201b895bb2828f209d5bd6c13ebde931)
-            [ "$copy_sha" = 4fa84ac82a5fdb96fd90298e5f5544d54fc600479e77a2d3c271b66538096a33 ] || preserve "Installed rc2 script differs"
             kind=previous ;;
-        # Published QMM rc1 pair with its installed script.
+        # Published QMM rc1 pair.
         dddea3be92cad27272ad0fa0c95e11ebd6f629e10eb63bd1c18d2b48fc4b0d6c:6873080e8126881ce97142121189603e33fc6b0a2c7f1497c1cdd11ed48e0fb1)
-            [ "$copy_sha" = 059cdf244ec7ca1c624edf302e659de9f791ae5ddfb7812198fddebebc3e1e59 ] || preserve "Installed rc1 script differs"
             kind=previous ;;
         # Official upstream v1.13 release pair and fixed-source v1.13 build pair.
         55bf71fa9d9f2048d3255ae7c0af929a41897ca7743f6ead34132a6ca4c79043:8ec7b9bbf0abb99a9c24b1b3ceef1ed5496f458e7dc22b09c33b098d5b2aad9e|\
         2a9ead07aec4db99e4b8ecfbc90dca75d6bb8a4db5753fc82f2c804226d156c0:74b47cbf6dcff71e9eef9dac6e94b7ae6fcc6612568bbbdcbba03aa7d19985cf)
-            [ "$copy_sha" = none ] || [ "$copy_sha" = 5473e11af436e0aa3651dd5d465dbdf52eedaf5a1ec6ef90ca3c74016ef26423 ] || preserve "Unknown stock installer"
             kind=stock ;;
         *) preserve "Unknown, modified or newer node/manager pair" ;;
     esac
