@@ -28,7 +28,8 @@ wget -qO- https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/insta
 
 - 直接下载脚本至受保护目录，用 `sh install.sh check` 只读预检。自动化场景请用 `下载命令 && sh install.sh ...` 明确捕获下载错误。管道退出码可能只反映最后一个命令。
 - 运行 `xbctl health` 和 `sh /etc/xboard-node/install.sh status` 确认在服版本。已有 rc1 / rc2 可以重跑上面的完整命令，或使用 `xbctl upgrade`。旧版本本地升级入口需要 curl，缺少时请从上面的公网入口重跑。
-- 仅接管安装脚本能识别的完整版本。已有相同目标会保留配置和凭据。同版健康时不重启。使用 `xbctl uninstall` 卸载，默认保留配置和流量数据。
+- rc3 的本地安装脚本缺失或仍为已知旧版时，从上面的公开地址运行 `upgrade --version 1.0-rc3`。健康检查通过后只更新安装脚本，遇到未知脚本会停止。
+- 仅接管安装脚本能识别的配套程序。已有相同目标会保留配置和凭据。同版健康时不重启。使用 `xbctl uninstall` 卸载，默认保留配置和流量数据。
 - rc3 在内存中把负的 WebSocket 握手超时恢复到 15 秒。旧的 -1 / 3600 / 3600 / 3600 组合改用默认重试间隔，最长基础间隔 60 秒，另有随机延迟。面板允许时会恢复推送。断开时保留轮询和流量上报。升级不会重写上述配置文件。
 
 [下载 rc3 程序、完整源码、许可和 SHA256SUMS](https://github.com/qmmcloud/mysh/releases/tag/xboard-node-v1.0-rc3)。对应源码为附件 `xboard-node-source.tar.gz`。
