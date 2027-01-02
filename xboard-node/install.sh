@@ -46,7 +46,7 @@ digest() {
     printf '%s' "${sum%% *}"
 }
 
-read_platform() {
+read_os() {
     os=unknown os_version=unknown
     if [ -r /etc/os-release ]; then
         while IFS='=' read -r key_name value; do
@@ -54,6 +54,9 @@ read_platform() {
             case $key_name in ID) os=$value ;; VERSION_ID) os_version=$value ;; esac
         done </etc/os-release
     fi
+}
+read_platform() {
+    read_os
     if [ "$action" != uninstall ]; then
         require_commands uname
         [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail "Use a Linux amd64 host"
@@ -207,6 +210,9 @@ check_overrides() {
             [ "$((0$perms & 0022))" -eq 0 ] || preserve "Writable systemd override or directory"
         done
     done
+}
+
+check_systemd_start() {
     start=$(systemctl show -p ExecStart --value "$unit") || preserve "Cannot check ExecStart"
     case "$start" in
         "{ path=$node ; argv[]=$node -c $conf ; ignore_errors=no ; "*) ;;
@@ -237,18 +243,23 @@ inspect() {
             [ -f "$path" ] && [ "$(stat -c %u "$path")" = 0 ] || preserve "Unexpected path $path"
         fi
     done
+    if [ -f "$service" ]; then
+        perms=$(stat -c %a "$service") || preserve "Cannot check service permissions"
+        [ "$((0$perms & 0022))" -eq 0 ] || preserve "Writable service definition"
+    fi
     if [ "$init" = systemd ]; then
         fragment=$(systemctl show -p FragmentPath "$unit") || preserve "Cannot query systemd"
         expected=
         if [ -e "$service" ]; then expected=$service; fi
         [ "$fragment" = "FragmentPath=$expected" ] || preserve "Service managed elsewhere"
         drops=$(systemctl show -p DropInPaths "$unit") || preserve "Cannot query systemd overrides"
+        if [ "$drops" != DropInPaths= ]; then
+            check_overrides "${drops#DropInPaths=}"
+        fi
         if [ -n "$expected" ]; then
             [ "$(systemctl show -p NeedDaemonReload "$unit")" = NeedDaemonReload=no ] ||
                 preserve "Service definition changed on disk"
-        fi
-        if [ "$drops" != DropInPaths= ]; then
-            check_overrides "${drops#DropInPaths=}"
+            check_systemd_start
         fi
     else
         [ ! -e /etc/conf.d/xboard-node ] && [ ! -e /etc/systemd/system/xboard-node.service ] ||
@@ -260,7 +271,7 @@ inspect() {
         done
     fi
     if [ ! -f "$service" ]; then
-        [ ! -e "$node" ] && [ ! -e "$cli" ] && [ ! -L "$link" ] && [ ! -e "$link" ] && [ ! -e "$self" ] &&
+        [ ! -e "$node" ] && [ ! -e "$cli" ] && [ ! -L "$link" ] && [ ! -e "$link" ] &&
             [ ! -e "$root/install-meta.json" ] || preserve "Conflicting or partial installation"
         if [ -e "$conf" ] || [ -e "$root/credentials.env" ]; then
             [ -s "$conf" ] && [ -s "$root/credentials.env" ] || preserve "Incomplete retained configuration"
@@ -289,13 +300,11 @@ inspect() {
         *) preserve "Unknown, modified or newer node/manager pair" ;;
     esac
     if [ "$init" = openrc ]; then
-        { [ "$kind" = current ] || [ "$kind" = previous ]; } && [ "$(cat "$service")" = "$(unit_text)" ] || preserve "Unknown OpenRC service"
-    else
-        unit_sha=$(while IFS= read -r line || [ -n "$line" ]; do
-            case "$line" in ''|'#'*) continue ;; esac
-            printf '%s\n' "$line"
-        done <"$service" | sha256sum)
-        case ${unit_sha%% *} in d5dcf2e8b5301e7ef6259b0994f5c20b73aff605e0b302ff72a849aed1ef9521|b38417d20cb421cf06fa0adde9f68b3fb3cf5ae458b00abfddbdb2bf09412242|44f2069ca42a0db917f0159879bdc83c0384e24e97f2846e1ecfd7bfa8d66890) ;; *) preserve "Unrecognized unit file" ;; esac
+        [ "$kind" != stock ] &&
+            [ "$(grep '^command=' "$service")" = "command=$node" ] &&
+            [ "$(grep '^command_args=' "$service")" = "command_args=\"-c $conf\"" ] &&
+            [ "$(grep '^directory=' "$service")" = "directory=$root" ] ||
+            preserve "Unexpected OpenRC command, configuration or working directory"
     fi
 }
 
@@ -440,7 +449,6 @@ snapshot() {
     for path in $files; do
         if [ -e "$path" ] || [ -L "$path" ]; then cp -a "$path" "$backup/$(key "$path")"; fi
     done
-    printf 'active=%d enabled=%d\n' "$replacing" "$replacing" >"$backup/state"
 }
 replace_file() {
     # Create a sibling on the target filesystem. A failed copy never removes the old file.
@@ -513,24 +521,10 @@ main() {
     [ "$version" = latest ] || [ "$version" = "$release" ] || fail "Unsupported QMM version. Use the matching installer"
     require_commands id
     [ "$(id -u)" = 0 ] || fail "Run from a root shell (su -). sudo is not required"
-    require_commands flock rm stat sha256sum cat
-    read_platform
-    if [ "$action" = install ]; then validate_request
-    elif [ "$force" = 1 ]; then fail "Use --force-reconfigure only with install"; fi
-    inspect
-    if [ "$action" = check ]; then
-        echo "Installation: $kind"
-        if [ "$kind" != current ]; then
-            require_commands mktemp cp mv chmod ln mkdir sleep
-            if [ -z "$local_node" ] || [ -z "$local_cli" ]; then need_download; fi
-        fi
-        case $kind in fresh|retained) ;; *) check_intent ;; esac
-        if [ "$kind" = current ]; then "$cli" health; fi
-        return 0
-    fi
+    # Let the downloaded installer check the installation under its own lock.
     if [ "$action" = upgrade ] && [ "$version" = latest ] && [ -z "$local_node$local_cli" ] && [ "$0" = "$self" ]; then
-        check_intent
-        require_commands mktemp
+        require_commands mktemp rm
+        read_os
         need_download
         stage=$(mktemp -d)
         trap finish EXIT
@@ -539,6 +533,21 @@ main() {
         [ "$marker" = '# Xboard-Node-QMM installer' ] || fail "Unexpected installer"
         /bin/sh -n "$stage/entry"
         /bin/sh "$stage/entry" "$@"
+        return 0
+    fi
+    require_commands flock rm stat sha256sum cat
+    read_platform
+    if [ "$action" = install ]; then validate_request
+    elif [ "$force" = 1 ]; then fail "Use --force-reconfigure only with install"; fi
+    if [ "$action" = check ]; then
+        inspect
+        echo "Installation: $kind"
+        if [ "$kind" != current ]; then
+            require_commands mktemp cp mv chmod ln mkdir sleep
+            if [ -z "$local_node" ] || [ -z "$local_cli" ]; then need_download; fi
+        fi
+        case $kind in fresh|retained) ;; *) check_intent ;; esac
+        if [ "$kind" = current ]; then "$cli" health; fi
         return 0
     fi
     exec 9>>/run/xboard-node-install.lock

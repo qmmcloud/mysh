@@ -69,10 +69,10 @@ curl -fsSL https://raw.githubusercontent.com/qmmcloud/mysh/main/xboard-node/inst
 
 - Linux x86_64（amd64），使用 systemd，已安装 curl 和可信根证书。
 - 原版 v1.13 的节点程序与 `xbctl` 为脚本能识别的配套版本，配置与凭据完整。
-- 服务正在运行且已启用开机自启，主服务文件可识别，systemd 已加载当前配置。
+- 服务正在运行且已启用开机自启，主服务文件由 root 管理，systemd 已加载当前配置。
 - 支持没有附加配置，或有一份、多份 systemd 附加配置（drop-in）。文件和所在目录须归 root 所有，组和其他用户不可写，不能是符号链接。
 - 已有的内存限制、文件句柄限制、重启间隔等设置原样保留。无需新增、删除或修改这些设置。脚本不限制内存值，也不比较附加配置的文本、注释或排列顺序。
-- 有附加配置时，脚本检查 systemd 合并后实际采用的启动命令。服务应由 root 在 `/etc/xboard-node` 下运行 `/usr/local/bin/xboard-node -c /etc/xboard-node/config.yml`，沿用原版的凭据文件设置。自定义启停命令、其他配置路径或更换服务用户等情况会在切换前停止，并提示冲突原因。
+- 脚本检查 systemd 实际采用的启动命令，允许自定义服务描述、日志和资源限制。服务应由 root 在 `/etc/xboard-node` 下运行 `/usr/local/bin/xboard-node -c /etc/xboard-node/config.yml`，沿用原版的凭据文件设置。自定义启停命令、其他配置路径或更换服务用户等情况会在切换前停止，并提示冲突原因。
 
 **升级前只读检查**
 
