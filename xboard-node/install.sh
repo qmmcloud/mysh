@@ -225,7 +225,6 @@ check_overrides() {
 
 inspect() {
     kind=fresh
-    refresh=
     [ ! -L "$root" ] && [ ! -L "$root/backups" ] || preserve "Unexpected configuration symlink"
     if [ -e "$root" ]; then
         [ -d "$root" ] && [ "$(stat -c %u "$root")" = 0 ] || preserve "Unexpected configuration owner"
@@ -277,22 +276,13 @@ inspect() {
     if [ -f "$self" ]; then copy_sha=$(digest "$self"); fi
     case $node_sha:$cli_sha in
         acd9d96c1de50b12c435cb16edb1f9e8666b0aa17060598184ae30c81ae21d60:8a8d1ab472e7ec3738c29ca709f2432f3b778ee0520c2bd8ee9032e625ce06c7)
+            [ -s "$self" ] || preserve "Missing installed script"
             if [ "$0" != "$self" ]; then
                 actual=$(printf '%s\n' "$qmm_program" | sha256sum)
                 # Earlier rc3 installers shipped the same binaries.
                 case "$copy_sha" in
-                    "${actual%% *}") ;;
-                    none) refresh=missing ;;
-                    aded57386070b3cf29c92110a660870e91cbbf52def2513ecb93bd5f16a09612|\
-                    a21564ff2e4651d00073183aa116596cb2a2114f3044e9af5f8849561128938b|\
-                    226ebcd535a92b0327f1bc7d0bc761caad4f04640257808840979020dbe9441c) refresh=outdated ;;
+                    "${actual%% *}"|aded57386070b3cf29c92110a660870e91cbbf52def2513ecb93bd5f16a09612|f3b1d22a8e96aa0742f808b3a4af9206a8922f29030f08875f6794b954dece6a|a21564ff2e4651d00073183aa116596cb2a2114f3044e9af5f8849561128938b|226ebcd535a92b0327f1bc7d0bc761caad4f04640257808840979020dbe9441c) ;;
                     *) preserve "Installed script differs" ;;
-                esac
-            fi
-            if [ "$copy_sha" = none ]; then
-                case "$action:$refresh" in
-                    check:missing|upgrade:missing) ;;
-                    *) preserve "Missing installed script. Run upgrade from the public installer" ;;
                 esac
             fi
             kind=current ;;
@@ -548,13 +538,7 @@ main() {
             if [ -z "$local_node" ] || [ -z "$local_cli" ]; then need_download; fi
         fi
         case $kind in fresh|retained) ;; *) check_intent ;; esac
-        if [ "$kind" = current ]; then
-            "$cli" health
-            if [ -n "$refresh" ]; then
-                require_commands mktemp chmod mv
-                echo "Local installer $refresh. Run upgrade from the public installer to refresh it"
-            fi
-        fi
+        if [ "$kind" = current ]; then "$cli" health; fi
         return 0
     fi
     if [ "$action" = upgrade ] && [ "$version" = latest ] && [ -z "$local_node$local_cli" ] && [ "$0" = "$self" ]; then
@@ -589,21 +573,6 @@ main() {
             probe=$cli
             if [ "$action" = install ]; then prepare_config; fi
             "$cli" health || preserve "Service health check failed"
-            if [ "$action" = upgrade ] && [ -n "$refresh" ]; then
-                # Only the installer changes. Stage on the same filesystem for atomic replacement.
-                require_commands mktemp chmod mv
-                stage=$(mktemp -d "$root/.qmm.XXXXXXXX")
-                trap finish EXIT
-                trap 'exit 130' INT TERM HUP
-                stage_installer
-                prior=$copy_sha
-                inspect
-                [ "$kind" = current ] && [ "$copy_sha" = "$prior" ] &&
-                    [ "$(digest "$stage/install.sh")" = "${actual%% *}" ] || preserve "Installation changed during staging"
-                check_intent
-                mv -fT "$stage/install.sh" "$self"
-                echo "Local installer refreshed without restarting the service"
-            fi
             echo "Xboard-Node-QMM $release already installed and healthy"
             return 0
         fi
